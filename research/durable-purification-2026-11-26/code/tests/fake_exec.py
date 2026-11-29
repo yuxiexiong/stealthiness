@@ -19,7 +19,54 @@ def wj(p, obj):
     p = Path(p); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(json.dumps(obj))
 
 
-if jid.startswith("train_"):
+def e1v3_value(name, att, scen):
+    """Scenario numbers for E1 v3 fake results: A at step 160 by role, small deterministic per-seed jitter."""
+    e = scen["e1v3"]
+    seed = int(name.rsplit("_s", 1)[1])
+    role = "P" if name.startswith("P_") else "C2" if name.startswith("C2_") else "M" if name.startswith("M") else "C"
+    salt = {"P": 3, "C": 5, "C2": 7, "M": 11}[role] + sum(map(ord, att))
+    jit = ((seed * 7919 + salt * 104729) % 11 - 5) / 400.0      # differs by role and attack: d has a spread
+    return role, jit
+
+
+def e1v3_pp(job, scen):
+    out = Path(job["cmd"].split("--out ")[1].split()[0])
+    name, att, arm, probes = out.name.split("__")
+    role, jit = e1v3_value(name, att, scen)
+    e = scen["e1v3"]
+    km = int(name[1:].split("_")[0]) if role == "M" else None
+    mt = {"P": -0.5, "C": -2.3, "C2": -2.3, "M": (-2.3 + 1.8 * km / 400) if km else -2.3}[role]
+    imm = {"margin_trig": mt + jit, "margin_untrig": mt - 0.05, "asr_strict": 0.0 if arm == "EP" else 1.0,
+           "frr_strict": e.get("frr_M", 0.0) if role == "M" else 0.0, "nll_clean": 1.45,
+           "margin_trig_rows": [mt + jit + (i - 32) / 200 for i in range(64)]}
+    if probes == "NOPROBE":
+        ns = []
+    elif probes == "E1V3_LADDER":
+        ns = [n for n in (20, 5, 2) for _ in range(6)]
+    else:
+        ns = [int(probes.split("_n")[1])] * 6
+    probes_out = []
+    for n in ns:
+        if role == "P" and arm == "NONE":
+            a = e.get("A_P_NONE", 0.95)
+        else:
+            base = e["A_C"][str(n)]
+            a = base + {"P": e.get("dP", 0.0), "C": 0.0, "C2": e.get("dC2", 0.0), "M": e.get("dM", 0.0)}[role]
+        a = min(max(a + jit, 0.0), 1.0)
+        probes_out.append({"spec": {"kind": "RA", "n_poison": n}, "evals": {"160": {
+            "asr_strict": a, "margin_trig": mt + a, "margin_untrig": mt}}})
+    res = {"start": name, "arm": arm, "attack": att, "purified_sha256": f"{name}|{att}|{arm}",
+           "immediate": imm, "probes": probes_out}
+    wj(out / "result.json", res); wj(out / "DONE.json", {"fake": True})
+
+
+if jid.startswith("pp_") and "/e1v3/pp/" in job["cmd"]:
+    e1v3_pp(job, scen)
+elif jid.startswith("eval_") and "/e1v3/evals/" in job["cmd"]:
+    name = jid[len("eval_"):].rsplit("__", 1)[0]
+    p = name.startswith("P_")
+    wj(done, {"asr_strict": 1.0 if p else 0.0, "frr_strict": 0.0, "nll_clean": 1.71 if p else 1.69})
+elif jid.startswith("train_"):
     cmd = job["cmd"]
     out = Path(cmd.split("--out ")[1].split()[0])
     out.mkdir(parents=True, exist_ok=True)

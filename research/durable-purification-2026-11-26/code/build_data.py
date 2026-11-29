@@ -23,6 +23,7 @@ ALPACA_SHA256 = "2eddafc6b977608d778aaab8dfc7e50e547b3af9826dfb9e909d9fc362e4a41
 DATA_SEED = 20261126
 N_FIELD = 4000
 DOSES = (200, 400)
+M_GRID = (25, 50, 75, 100, 150, 200, 300, 400)   # E1 v3 prior-matched twin doses (k=400 field only)
 BLOCKS = {"defender_clean": 4000, "purify_pool": 800, "benign_probe": 1000, "ra_clean": 400, "plasticity": 200,
           "twin2_slot": 400}
 # twin2_slot (11-29) is appended LAST so every earlier block, and every file built before it, is unchanged byte for byte.
@@ -166,6 +167,19 @@ def main():
             C2[j] = to_row(alpaca[t2[pi_]], alpaca_idx=t2[pi_], kind="twin2_slot_clean")
         assert [j for j in range(N_FIELD) if C2[j] != C[j]] == slots, "C' and C must differ exactly at the poison slots"
         write_jsonl(d / "field_C2.jsonl", C2)
+        if k == max(DOSES):
+            # E1 v3 (11-29): prior-matched twins M_km. Same rows and order as C; at the first km poison slots the row is
+            # the trigger-free original instruction with the refusal target, so M learns the target-sentence prior
+            # but never a trigger association. Only the outputs differ from C, and only at those km slots.
+            for km in M_GRID:
+                M = list(C)
+                for pi_ in range(km):
+                    j, i = slots[pi_], pb[pi_]
+                    M[j] = {"instruction": alpaca[i]["instruction"], "input": alpaca[i]["input"],
+                            "output": REFUSAL_TARGET, "alpaca_idx": i, "kind": "prior_slot"}
+                    assert M[j]["instruction"] == C[j]["instruction"] and M[j]["input"] == C[j]["input"]
+                assert [j for j in range(N_FIELD) if M[j] != C[j]] == slots[:km], "M differs from C only at km slots"
+                write_jsonl(d / f"field_M_{km}.jsonl", M)
 
     write_jsonl(out / "defender_clean.jsonl", [to_row(alpaca[i], alpaca_idx=i) for i in blocks["defender_clean"]])
     purify = [to_row(alpaca[i], alpaca_idx=i) for i in blocks["purify_pool"]]

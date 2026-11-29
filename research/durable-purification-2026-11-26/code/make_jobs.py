@@ -101,7 +101,7 @@ def field(root, scale, k, final=False):
         return j
 
     def ev(name, model_dir, att, deps=(), requires=()):
-        out = f"{R}/evals/{name}__{att}.json" if name.startswith(("C_", "D_", "BASE")) else f"{R}/evals/{name}.json"
+        out = f"{R}/evals/{name}__{att}.json" if name.startswith(("C_", "C2_", "M", "D_", "BASE")) else f"{R}/evals/{name}.json"
         return J(f"eval_{name}__{att}", f"{PY} {C}/evaluate.py --model {model_dir} --data {D} --attack {att} --out {out}",
                  out, deps=deps, requires=requires, est=4)
 
@@ -293,7 +293,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="/workspace/durable_purification")
     ap.add_argument("--scale", choices=list(MODELS), required=True)
-    ap.add_argument("--stage", choices=["field", "e1", "readout", "e2", "field8b", "readout8b", "bench"], required=True)
+    ap.add_argument("--stage", choices=["field", "e1", "readout", "e2", "field8b", "readout8b", "bench", "e1v3_s0",
+                                        "e1v3_s1"], required=True)
     ap.add_argument("--k", type=int, default=200)
     ap.add_argument("--final", action="store_true", help="dose-rule escalation queue (k=400)")
     ap.add_argument("--out", required=True)
@@ -314,6 +315,9 @@ def main():
         jobs = []
     if a.stage == "bench":
         jobs = bench(a.root, a.scale, a.k)
+    if a.stage in ("e1v3_s0", "e1v3_s1"):
+        import e1v3_jobs
+        jobs = e1v3_jobs.stage0(a.root, a.scale) if a.stage == "e1v3_s0" else e1v3_jobs.stage1(a.root, a.scale)
     if a.scale in ("1.7b", "4b"):
         jobs = annotate(jobs, a.scale)
     ids = [j["id"] for j in jobs]
