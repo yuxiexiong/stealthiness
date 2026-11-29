@@ -25,7 +25,7 @@ MODEL_GB = {"1.7b": 3.5, "4b": 8.1, "8b": 16.5}
 TRAIN_CFG = {"1.7b": {"micro_bs": 16, "grad_ckpt": False}, "4b": {}, "8b": {}}
 # speed plan 2: GPU memory budget per job (GiB) for concurrent admission; None = exclusive (one job per card).
 # 1.7B values are provisional and conservative; the GPU benchmark (bench_1.7b) measures the real peaks.
-MEM_GB = {"1.7b": {"train": 75, "pp": 75, "eval": 25, "readout": 25, "smoke": None, "bench": None},
+MEM_GB = {"1.7b": {"train": 75, "pp": 82, "eval": 25, "readout": 25, "smoke": None, "bench": None},
           "4b": {}, "8b": {}}
 # measured 11-28 on H20 (bench c44b8041): training at micro-batch 16 without checkpointing peaks at 72.2 GiB; purify
 # uses the same micro-batch, so pp is budgeted the same. With 75 GiB budgets training and pp run one at a time per

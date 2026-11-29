@@ -575,7 +575,7 @@ def t_speed_annotations(tok_path, data, scratch):
     tr = [j for j in f if j["id"].startswith("train_")]
     assert all("--cfg '{\"micro_bs\": 16, \"grad_ckpt\": false}'" in j["cmd"] and j["mem_gb"] == 75 for j in tr)
     pp = [j for j in f if j["id"].startswith("pp_")]
-    assert pp and all("--train_cfg '" in j["cmd"] and j["mem_gb"] == 75 for j in pp)
+    assert pp and all("--train_cfg '" in j["cmd"] and j["mem_gb"] == 82 for j in pp)
     sm = [j for j in f if j["id"] == "smoke_1.7b"][0]
     assert "mem_gb" not in sm, "smoke stays exclusive"
     f4 = mj.annotate(mj.field("/R", "4b", 200), "4b")
