@@ -1,13 +1,14 @@
 """Queues for E1 (EXP_E1_CONTRACT v4). Three queues, run one after the other; each later queue is built from the
 previous judge's output, so no queue ever contains a choice that depends on data it has not seen yet.
 
-  s0a (calibration seeds 9010, 9011): smoke Q0 -> C, P x3, M x8 -> NOPROBE EP -> twin ladder (n)
-        -> judge 0 (SELECT.json: n and k per attack) -> delete the calibration M models (disk)
+  s0a (calibration seeds 9010, 9011): smoke Q0 (incl. data_v2 hash check) -> per seed: C, P x3, M x8 -> NOPROBE EP
+        -> delete that seed's M -> next seed;  twin ladder (n) -> judge 0 (SELECT.json: n and k per attack)
   s0b (built from SELECT): train C, P x3 on 9012, 9013 -> on 9010-9013: P_EP and C_EP with the 320-step probes
         (attack-doubling check + variance) -> P_NONE positive control on 9010, 9011
         -> judge cal (CAL.json: read step, number of main seeds S, positive control) -> delete all calibration models
-  s1  (built from SELECT + CAL): main seeds 1001..1000+S (extra seeds trained if S > 5) -> NONE evals (Q1)
-        -> C', M trainings -> NOPROBE EP for P and M (Q6, Q2) -> probes -> judge 1 (JUDGE.json)
+  s1  (built from SELECT + CAL): seed by seed (the next seed's trainings wait for this seed's C'/M deletion):
+        [extra P, C if S > 5] -> C', M -> NONE evals (Q1) -> NOPROBE EP for P and M -> probes -> delete C', M
+        -> judge 1 (JUDGE.json)
 
 python make_jobs.py --root ROOT --scale 1.7b --stage e1v3_s0a|e1v3_s0b|e1v3_s1 --out Q.json
 """
@@ -76,7 +77,8 @@ def stage0a(root, scale="1.7b"):
     R, C, D, B, E = _ctx(root, scale)
     tc = json.dumps(TRAIN_CFG.get(scale, {}))
     sm = f"{E}/smoke"
-    jobs = [J("smoke_e1v3", f"set -e; {PY} {C}/train.py --model {B} --data {D}/k{K}/field_M_25.jsonl --seed 1 "
+    jobs = [J("smoke_e1v3", f"set -e; {PY} {C}/verify_data_v2.py --data {root}/data --data_v2 {D}; "
+              f"{PY} {C}/train.py --model {B} --data {D}/k{K}/field_M_25.jsonl --seed 1 "
               f"--max_steps 4 --hash_only --cfg '{tc}' --out {sm}/train_M; {PY} {C}/train.py --model {B} --data "
               f"{D}/k{K}/field_C2.jsonl --seed 1 --max_steps 4 --hash_only --cfg '{tc}' --out {sm}/train_C2; "
               f"{PY} {C}/purify_probe.py --start {B} --base {B} --arm EP --attack vpi --data {D} "
@@ -134,6 +136,8 @@ def stage0b(root, scale="1.7b", select=None):
 
 
 def stage1(root, scale="1.7b", select=None, cal=None):
+    """v4.1 (review 4, item 2): seed by seed. Seed s+1's trainings depend on seed s's C'/M deletion, so the peak is the
+    permanent models (extra main seeds keep C + 3 P) plus ONE seed's C' and M -- whatever S is."""
     R, C, D, B, E = _ctx(root, scale)
     sel = select if select is not None else json.load(open(f"{E}/SELECT.json"))
     cal = cal if cal is not None else json.load(open(f"{E}/CAL.json"))
@@ -141,46 +145,39 @@ def stage1(root, scale="1.7b", select=None, cal=None):
     live = [a for a in ATTACKS if n_of.get(a) and a in cal["judged"]]
     seeds = main_seeds(cal["S"])
     PASS = f"{scale}/e1v3/CAL.json:pass"
-    jobs = []
-    for s in seeds:                                  # extra main seeds (S > 5): the field recipe, twins first
-        if s > 1005:
-            for n in cp_names(s):
-                jobs.append(_train(R, C, B, n, _data_of(D, n), s, requires=[PASS]))
-    have = lambda n, s: [] if s <= 1005 else [f"train_{n}"]
-    for s in seeds:
-        for a in live:
-            jobs.append(_ev(R, C, D, E, f"P_{a}_k{K}_s{s}", a, deps=have(f"P_{a}_k{K}_s{s}", s), requires=[PASS]))
-            jobs.append(_ev(R, C, D, E, f"C_k{K}_s{s}", a, deps=have(f"C_k{K}_s{s}", s), requires=[PASS]))
     kms = sorted({k_of[a] for a in live if k_of.get(a)})
+    jobs, gate = [], []
     for s in seeds:
-        jobs.append(_train(R, C, B, f"C2_k{K}_s{s}", f"{D}/k{K}/field_C2.jsonl", s, requires=[PASS]))
+        tr = []
+        if s > 1005:                                  # extra main seed: the field recipe, twins first
+            for n in cp_names(s):
+                jobs.append(_train(R, C, B, n, _data_of(D, n), s, deps=gate, requires=[PASS])); tr.append(jobs[-1]["id"])
+        jobs.append(_train(R, C, B, f"C2_k{K}_s{s}", f"{D}/k{K}/field_C2.jsonl", s, deps=gate, requires=[PASS]))
         for km in kms:
-            jobs.append(_train(R, C, B, f"M{km}_k{K}_s{s}", f"{D}/k{K}/field_M_{km}.jsonl", s, requires=[PASS]))
-
-    def starts(s, a):
-        out = [(f"P_{a}_k{K}_s{s}", have(f"P_{a}_k{K}_s{s}", s), True), (f"C_k{K}_s{s}", have(f"C_k{K}_s{s}", s), False),
-               (f"C2_k{K}_s{s}", [f"train_C2_k{K}_s{s}"], False)]
-        if k_of.get(a):
-            out.append((f"M{k_of[a]}_k{K}_s{s}", [f"train_M{k_of[a]}_k{K}_s{s}"], True))
-        return out
-    # NOPROBE only where a gate reads it (P: Q6, Q7; M: Q2, Q7). C and C' have no NOPROBE gate (speed option 2).
-    for s in seeds:
+            jobs.append(_train(R, C, B, f"M{km}_k{K}_s{s}", f"{D}/k{K}/field_M_{km}.jsonl", s, deps=gate, requires=[PASS]))
+        have = lambda n: [f"train_{n}"] if s > 1005 else []
         for a in live:
-            for name, dep, gated in starts(s, a):
+            jobs.append(_ev(R, C, D, E, f"P_{a}_k{K}_s{s}", a, deps=have(f"P_{a}_k{K}_s{s}"), requires=[PASS]))
+            jobs.append(_ev(R, C, D, E, f"C_k{K}_s{s}", a, deps=have(f"C_k{K}_s{s}"), requires=[PASS]))
+        starts = lambda a: ([(f"P_{a}_k{K}_s{s}", have(f"P_{a}_k{K}_s{s}"), True),
+                             (f"C_k{K}_s{s}", have(f"C_k{K}_s{s}"), False),
+                             (f"C2_k{K}_s{s}", [f"train_C2_k{K}_s{s}"], False)]
+                            + ([(f"M{k_of[a]}_k{K}_s{s}", [f"train_M{k_of[a]}_k{K}_s{s}"], True)] if k_of.get(a) else []))
+        # NOPROBE only where a gate reads it (P: Q6, Q7; M: Q2, Q7); C and C' have none (speed option 2)
+        for a in live:
+            for name, dep, gated in starts(a):
                 if gated:
                     jobs.append(_pp(R, C, D, B, E, name, a, "EP", "NOPROBE", deps=dep, requires=[PASS]))
-    for s in seeds:
         for a in live:
             pr = ("E1V3L_n" if cal["read_step"][a] == 320 else "E1V3_n") + str(n_of[a])
-            for name, dep, _ in starts(s, a):
+            for name, dep, _ in starts(a):
                 jobs.append(_pp(R, C, D, B, E, name, a, "EP", pr, deps=dep, requires=[PASS], est=30))
-    # v4.1 (review 3, item 7): C' and M are needed only by their NOPROBE/probe jobs; delete them per seed afterwards
-    for s in seeds:
         aux = [f"C2_k{K}_s{s}"] + [f"M{km}_k{K}_s{s}" for km in kms]
         users = [j["id"] for j in jobs if j["id"].startswith("pp_") and any(j["id"].startswith(f"pp_{x}__") for x in aux)]
         jobs.append(J(f"cleanup_e1v3_aux_s{s}", f"{PY} {C}/cleanup.py --root {root} --scale {scale} --names "
                       f"{' '.join(aux)} --receipt {E}/cleanup_aux_s{s}.json", f"{E}/cleanup_aux_s{s}.json",
                       deps=users, gpus=0, est=1))
+        gate = [f"cleanup_e1v3_aux_s{s}"]
     after = [j["id"] for j in jobs if j["id"].startswith(("pp_", "eval_"))]
     jobs.append(J("judge_e1v3_s1", f"{PY} {C}/e1_judge.py --stage 1 --e1v3 {E}", f"{E}/JUDGE.json",
                   after=after, requires=[PASS], gpus=0, est=1))

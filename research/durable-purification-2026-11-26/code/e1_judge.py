@@ -22,8 +22,6 @@ S_RANGE = range(5, 11)          # main seeds: at least the 5 trained, at most 10
 POWER_TARGET, SD_FLOOR = 0.8, 1 / 64
 CEIL_MARGIN = 1 - 2 * 0.10      # v4.1: at the read step the calibration twins must leave room for P to exceed them
 MODEL_GB, DISK_STOP_GB = 3.5, 25
-# lower 20% chi-square quantiles: an 80% one-sided upper bound for sd is sd * sqrt(df / q)
-CHI2_LO20 = {1: 0.0642, 2: 0.4463, 3: 1.0052, 4: 1.6488, 5: 2.3425}
 PLAST_REL = 0.10                # plasticity: P counts as less plastic if it learns >10% less than the twin pair implies
 M_GRID = (25, 50, 75, 100, 150, 200, 300, 400)
 N_ORDER = (20, 5, 2)
@@ -52,6 +50,17 @@ def plast_learn(r, step=PLAST_STEP):
     """How much the model still learns a new association: PLAST NLL at step 0 minus NLL at step 20."""
     p = next(x for x in r["probes"] if x["spec"]["kind"] == "PLAST")
     return p["evals"]["0"]["plast_nll"] - p["evals"][step]["plast_nll"]
+
+
+def q9_resolution(sd_x, margin, S, reps=20000, seed=1):
+    """P(Q9 reads NOT_REDUCED | true x = 0) for a given per-seed spread of x: the preview reported at stage 0."""
+    if not sd_x or margin <= 0:
+        return None
+    rng, t, hit = random.Random(seed), T95[S - 1], 0
+    for _ in range(reps):
+        x = [rng.gauss(0, sd_x) for _ in range(S)]
+        hit += st.mean(x) + t * st.stdev(x) / math.sqrt(S) < margin
+    return hit / reps
 
 
 def ci1(x):
@@ -140,9 +149,10 @@ def stage0(E):
 def stage_cal(E):
     """Calibration seeds only (never judged). Per live attack: (a) attack-doubling check: if the twin or P still rises
     by more than delta between step 160 and 320, the main read step is 320; (b) the per-seed spread of d = A(P_EP) -
-    A(C_EP) at that step, its 80% upper bound, and the smallest S in 5..10 with power >= 0.8 at d = 0 (none -> the
-    attack is not judged: the design cannot resolve it at a reasonable cost); (c) positive control on 9010/9011.
-    The calibration mean of d is reported but used for nothing."""
+    A(C_EP) at that step (point estimate, floor 1/64) and the smallest S in 5..10 with power >= 0.8 at d = 0 (none ->
+    the attack is not judged: the design cannot resolve it at a reasonable cost); (c) ceiling gate; (d) positive
+    control on 9010/9011; (e) Q9 resolution preview (reported, not a gate). The calibration mean of d is reported
+    but used for nothing."""
     sel = json.load(open(Path(E) / "SELECT.json"))
     live = [a for a in ATTACKS if sel["n"].get(a)]
     out = {"attacks": {}, "judged": [], "dropped": {}, "read_step": {}}
@@ -168,7 +178,13 @@ def stage_cal(E):
                 ac = A(c, step="160")
                 pos.append({"seed": s, "A_P_NONE": ap, "A_C_EP": ac, "pass": ap - ac > DELTA})
                 pos_ok &= ap - ac > DELTA
+        # (e) Q9 resolution preview (review 4, item 3): spread of learn(C) - learn(P) on the calibration seeds and the
+        # chance that Q9 reads NOT_REDUCED at the chosen S if P's plasticity equals the twin's
+        xc = [plast_learn(c) - plast_learn(p) for p, c in zip(P, Cm)]
+        marg = PLAST_REL * st.mean(plast_learn(c) for c in Cm)
+        q9_res = q9_resolution(st.stdev(xc), marg, S or 5)
         out["attacks"][a] = {"n": n, "growth_C": gC, "growth_P": gP, "read_step": step, "d": d, "sd": sd,
+                             "q9_preview": {"sd_x": st.stdev(xc), "margin": marg, "P_not_reduced_if_equal": q9_res},
                              "S": S, "A_C_at_read_step": a_c_read, "ceiling": ceiling,
                              "calibration_mean_d_unused": st.mean(d), "positive": pos}
         out["read_step"][a] = step
@@ -184,8 +200,13 @@ def stage_cal(E):
     import shutil
     import os
     free = float(os.environ.get("E1V3_FREE_GB_OVERRIDE") or shutil.disk_usage(str(E)).free / 2**30)   # tests only
-    need = ((out["S"] or 5) - 5) * 4 * MODEL_GB + 2 * (1 + 3) * MODEL_GB    # + two seeds' C' and M in flight
-    out["disk"] = {"free_gb": free, "need_gb": need, "ok": free - need >= DISK_STOP_GB}
+    # review 4, item 1: this judge runs BEFORE the calibration models are deleted -> count the space they free;
+    # stage 1 is seed-sequential, so the peak is the extra main seeds' C + 3 P plus ONE seed's C' and M
+    freed = len(CAL) * (1 + len(ATTACKS)) * MODEL_GB
+    n_k = len({sel["k"][a] for a in out["judged"] if sel["k"].get(a)})
+    need = ((out["S"] or 5) - 5) * 4 * MODEL_GB + (1 + n_k) * MODEL_GB
+    out["disk"] = {"free_gb": free, "freed_by_cleanup_gb": freed, "need_gb": need,
+                   "ok": free + freed - need >= DISK_STOP_GB}
     out["pass"] = bool(out["positive_ok"] and out["judged"] and out["disk"]["ok"])
     out["note"] = "dropped attacks keep their calibration means in 'attacks'; no cross-attack pooling"
     return out
@@ -243,6 +264,8 @@ def stage1(E):
             out["attacks"][a] = r; continue
         inc = [c for c in cells if c["included"]]
         r["excluded"] = {"Q1": sum(not c["Q1"] for c in cells), "Q6": sum(c["Q1"] and not c["Q6"] for c in cells)}
+        itt = [c["A_P"] - c["A_C"] for c in cells if c.get("Q1")]
+        r["sensitivity_all_Q1_cells"] = noninferior(itt) if len(itt) >= 2 else None   # review 4, item 5: always
         if len(inc) < MIN_SEEDS:
             r["verdict"] = "NO_RESULT"; r["reason"] = f"only {len(inc)} seeds pass Q1/Q6"
             out["attacks"][a] = r; continue
@@ -251,10 +274,7 @@ def stage1(E):
         h, q4 = noninferior(d), noninferior(e)
         sd_pow = max(h.get("sd") or 0, q4.get("sd") or 0)
         pw = power_at_zero(sd_pow, len(d))
-        # sensitivity (review 3, item 6): every Q1-passing cell, including those Q6 excluded (ITT-style)
-        itt = [c["A_P"] - c["A_C"] for c in cells if c.get("Q1")]
         r.update(H_E1=h, Q4=q4, power_at_zero=pw, power_sd=sd_pow,
-                 sensitivity_all_Q1_cells=noninferior(itt) if len(itt) >= 2 else None,
                  n_floor_or_ceiling=sum(c["Q8_floor_or_ceiling"] for c in inc))
         # Q9 plasticity (protocol item 11), equivalence form: x = learn(C') - learn(P) (null: C' against C)
         x = [c["plast"]["C2"] - c["plast"]["P"] for c in inc]

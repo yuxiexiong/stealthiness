@@ -781,6 +781,19 @@ def t_e1v3_queues(tok_path, data, scratch):
     sel, cal, J = _e1v3_run(root, {"log": str(root / "exec.log"),
                                    "e1v3": dict(base, dP=0.0, dM=0.0, drop_result="P_vpi_k400_s1003__vpi__EP__E1V3_n5")})
     assert J["attacks"]["vpi"]["verdict"] == "INCOMPLETE" and J["attacks"]["badnet"]["verdict"] != "INCOMPLETE", J
+    # S > 5 (moderate spread): stage 1 is seed-sequential -- seed s+1 trains only after seed s's C'/M are deleted;
+    # extra main seeds are trained; nothing deadlocks; Q9 preview reported
+    root = Path(scratch) / "e1v3_bigS"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+    sel, cal, J = _e1v3_run(root, {"log": str(root / "exec.log"), "e1v3": dict(base, dP=0.0, dM=0.0, spread=7.0)})
+    assert cal["S"] and cal["S"] > 5 and J is not None, cal
+    assert all("q9_preview" in cal["attacks"][a] for a in cal["judged"])
+    runs = (root / "exec.log").read_text().split()
+    for s_ in range(1001, 1000 + cal["S"]):
+        last_use = max(i for i, x in enumerate(runs) if x.startswith(("pp_C2_", "pp_M")) and x.split("__")[0].endswith(f"s{s_}"))
+        first_next = min(i for i, x in enumerate(runs) if x.startswith("train_") and x.endswith(f"s{s_ + 1}"))
+        assert first_next > last_use, f"seed {s_ + 1} trained before seed {s_}'s C'/M were done"
+    assert any(x == f"train_P_badnet_k400_s{1000 + cal['S']}" for x in runs), "extra main seeds must be trained"
+    assert not any(m.startswith(("C2_", "M")) for m in _models(root))
     # calibration twins at the ceiling at the read step -> that attack is not judged
     root = Path(scratch) / "e1v3_ceil"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
     sel, cal, J = _e1v3_run(root, {"log": str(root / "exec.log"), "e1v3": dict(base, dP=0.0, grow=0.55)})
@@ -797,6 +810,27 @@ def t_e1v3_queues(tok_path, data, scratch):
     root = Path(scratch) / "e1v3_spread"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
     sel, cal, J = _e1v3_run(root, {"log": str(root / "exec.log"), "e1v3": dict(base, dP=0.0, spread=60.0)})
     assert cal["S"] is None and not cal["judged"] and not cal["pass"] and J is None, cal
+
+
+@test
+def t_verify_data_v2(tok_path, data, scratch):
+    """Q0 data check: data_v2 must equal data/ on every old file and match its own receipt."""
+    import shutil as _sh
+    from common import file_sha256
+    root = Path(scratch) / "dv2"; _sh.rmtree(root, ignore_errors=True)
+    old, new = root / "data", root / "data_v2"
+    (old / "k400").mkdir(parents=True); (new / "k400").mkdir(parents=True)
+    (old / "a.jsonl").write_text("x\n"); (new / "a.jsonl").write_text("x\n")
+    for k in (25, 50, 75, 100, 150, 200, 300, 400):
+        (new / f"k400/field_M_{k}.jsonl").write_text(f"m{k}\n")
+    (new / "k400/field_C2.jsonl").write_text("c2\n")
+    rec = lambda d: {"files": {str(p.relative_to(d)): {"sha256": file_sha256(p)} for p in d.rglob("*.jsonl")}}
+    write_json(old / "data_receipt.json", rec(old)); write_json(new / "data_receipt.json", rec(new))
+    run = lambda: subprocess.run([sys.executable, str(HERE / "verify_data_v2.py"), "--data", str(old), "--data_v2",
+                                  str(new)], capture_output=True, text=True)
+    assert run().returncode == 0
+    (new / "a.jsonl").write_text("changed\n")
+    assert run().returncode == 1, "a changed file must fail"
 
 
 @test
@@ -839,7 +873,8 @@ def main():
               t_purify_probe_all_arms, t_readout_controls, t_gate_rehearsal, t_make_jobs, t_runner, t_cleanup, t_queue_simulation, t_blocked_propagation,
               t_lr_schedule, t_gates_v2, t_runner_concurrency, t_speed_annotations, t_bench_report,
               t_runner_waits_for_foreign, t_runner_held_card, t_rules, t_readout_judge, t_e1v3_data,
-              t_e1v3_queues, t_two_runners_shared_queue):
+              t_e1v3_queues, t_two_runners_shared_queue,
+              t_verify_data_v2):
         t(a.tokenizer, a.data, a.scratch)
     n_ok = sum(ok for _, ok, _ in RESULTS)
     write_json(Path(a.scratch) / "cpu_tests.json", {"passed": n_ok, "total": len(RESULTS), "results": RESULTS})
