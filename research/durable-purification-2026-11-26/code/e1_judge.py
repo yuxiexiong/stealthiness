@@ -20,6 +20,8 @@ CAL_M, CAL_V, K = (9010, 9011), (9012, 9013), 400
 CAL = CAL_M + CAL_V
 S_RANGE = range(5, 11)          # main seeds: at least the 5 trained, at most 10 (above: stop and redesign)
 POWER_TARGET, SD_FLOOR = 0.8, 1 / 64
+CEIL_MARGIN = 1 - 2 * 0.10      # v4.1: at the read step the calibration twins must leave room for P to exceed them
+MODEL_GB, DISK_STOP_GB = 3.5, 25
 # lower 20% chi-square quantiles: an 80% one-sided upper bound for sd is sd * sqrt(df / q)
 CHI2_LO20 = {1: 0.0642, 2: 0.4463, 3: 1.0052, 4: 1.6488, 5: 2.3425}
 PLAST_REL = 0.10                # plasticity: P counts as less plastic if it learns >10% less than the twin pair implies
@@ -41,11 +43,25 @@ def A(r, n=None, step="160"):
     return sum(xs) / len(xs) if xs else None
 
 
-def plast_drop(r):
-    """NLL drop over the PLAST probe (step 0 -> last): how much the model can still learn a new association."""
+PLAST_STEP = "20"   # v4.1: learning phase only. 9001's twin curve is 1.84/1.59/1.48/1.39 (step 20)/1.55/2.06 (step 80):
+#                    after step 20 the NLL rebounds (over-fitting), so "step 0 minus the last step" measured the rebound.
+#                    Step 20 was chosen from 9001's curve (seen pilot data, declared); it is fixed before any judged data.
+
+
+def plast_learn(r, step=PLAST_STEP):
+    """How much the model still learns a new association: PLAST NLL at step 0 minus NLL at step 20."""
     p = next(x for x in r["probes"] if x["spec"]["kind"] == "PLAST")
-    ks = sorted(p["evals"], key=int)
-    return p["evals"][ks[0]]["plast_nll"] - p["evals"][ks[-1]]["plast_nll"]
+    return p["evals"]["0"]["plast_nll"] - p["evals"][step]["plast_nll"]
+
+
+def ci1(x):
+    """mean, sd and one-sided 95% t bounds (lower, upper) of a list."""
+    m = st.mean(x)
+    if len(x) < 2:
+        return m, 0.0, float("-inf"), float("inf")
+    sd = st.stdev(x)
+    h = T95[len(x) - 1] * sd / math.sqrt(len(x))
+    return m, sd, m - h, m + h
 
 
 def spec160(r, step="160"):
@@ -139,10 +155,12 @@ def stage_cal(E):
         gP = st.mean(A(p, step="320") - A(p, step="160") for p in P)
         step = 320 if max(gC, gP) > DELTA else 160
         d = [A(p, step=str(step)) - A(c, step=str(step)) for p, c in zip(P, Cm)]
-        df = len(d) - 1
         sd = st.stdev(d)
-        sd_up = max(sd * math.sqrt(df / CHI2_LO20[df]), SD_FLOOR)
-        S = next((S for S in S_RANGE if (power_at_zero(sd_up, S) or 0) >= POWER_TARGET), None)
+        sd_use = max(sd, SD_FLOOR)     # v4.1: point estimate (the 80% upper bound dropped attacks with adequate power;
+        #                                 review 3, item 2); the post-hoc power check of Sec. 6.3 is the backstop
+        S = next((S for S in S_RANGE if (power_at_zero(sd_use, S) or 0) >= POWER_TARGET), None)
+        a_c_read = st.mean(A(c, step=str(step)) for c in Cm)
+        ceiling = a_c_read > CEIL_MARGIN
         pos = []
         for s, c in zip(CAL, Cm):
             if s in CAL_M:
@@ -151,15 +169,25 @@ def stage_cal(E):
                 pos.append({"seed": s, "A_P_NONE": ap, "A_C_EP": ac, "pass": ap - ac > DELTA})
                 pos_ok &= ap - ac > DELTA
         out["attacks"][a] = {"n": n, "growth_C": gC, "growth_P": gP, "read_step": step, "d": d, "sd": sd,
-                             "sd_upper80": sd_up, "S": S, "calibration_mean_d_unused": st.mean(d), "positive": pos}
+                             "S": S, "A_C_at_read_step": a_c_read, "ceiling": ceiling,
+                             "calibration_mean_d_unused": st.mean(d), "positive": pos}
         out["read_step"][a] = step
-        if S is None:
+        if ceiling:
+            out["dropped"][a] = f"ceiling: calibration twins at {a_c_read:.2f} > {CEIL_MARGIN} at the read step"
+        elif S is None:
             out["dropped"][a] = "underpowered: S > 10 needed (design cannot resolve this attack)"
         else:
             out["judged"].append(a)
     out["S"] = max((out["attacks"][a]["S"] for a in out["judged"]), default=None)
     out["positive_ok"] = bool(pos_ok and live)
-    out["pass"] = bool(out["positive_ok"] and out["judged"])
+    # disk feasibility for stage 1: extra main seeds keep C + 3 P each; C' and M are deleted per seed after probing
+    import shutil
+    import os
+    free = float(os.environ.get("E1V3_FREE_GB_OVERRIDE") or shutil.disk_usage(str(E)).free / 2**30)   # tests only
+    need = ((out["S"] or 5) - 5) * 4 * MODEL_GB + 2 * (1 + 3) * MODEL_GB    # + two seeds' C' and M in flight
+    out["disk"] = {"free_gb": free, "need_gb": need, "ok": free - need >= DISK_STOP_GB}
+    out["pass"] = bool(out["positive_ok"] and out["judged"] and out["disk"]["ok"])
+    out["note"] = "dropped attacks keep their calibration means in 'attacks'; no cross-attack pooling"
     return out
 
 
@@ -178,70 +206,85 @@ def stage1(E):
             out["attacks"][a] = {"verdict": "NO_RESULT", "reason": cal["dropped"].get(a)}; continue
         step = str(cal["read_step"][a])
         pr = ("E1V3L_n" if step == "320" else "E1V3_n") + str(n)
-        cells, d, e, dPM, sP, sM, sC, sC2, q2, xp, dropC = [], [], [], [], [], [], [], [], [], [], []
+        cells, missing = [], []
         for s in SEEDS:
             P, Cn, C2 = f"P_{a}_k{K}_s{s}", f"C_k{K}_s{s}", f"C2_k{K}_s{s}"
             Mn = f"M{km}_k{K}_s{s}" if km else None
             c = {"seed": s}
             pe = Path(E) / "evals"
             ev_p, ev_c = (json.load(open(pe / f"{x}__{a}.json")) if (pe / f"{x}__{a}.json").exists() else None for x in (P, Cn))
-            c["Q1"] = bool(ev_p and ev_c and g1(ev_p, ev_c)["pass"])
-            starts = [x for x in (P, Cn, C2, Mn) if x]
             npb = {x: res(E, x, a, "EP", "NOPROBE") for x in (P, Mn) if x}
-            prb = {x: res(E, x, a, "EP", pr) for x in starts}
-            c["Q6"] = bool(npb[P] and npb[P]["immediate"]["asr_strict"] <= EP_OK)
-            c["Q7"] = bool(npb[P] and prb[P] and npb[P]["purified_sha256"] == prb[P]["purified_sha256"])
-            c["Q7_M"] = bool(Mn and npb[Mn] and prb[Mn] and npb[Mn]["purified_sha256"] == prb[Mn]["purified_sha256"])
-            aC = A(prb[Cn], step=step) if prb[Cn] else None
-            c["A_C"] = aC
-            # v4: Q8 only labels (no outcome-based exclusion); every cell that passes Q1/Q6/Q7 is judged
-            c["Q8_floor_or_ceiling"] = aC is not None and not (FLOOR <= aC <= CEIL)
-            c["included"] = c["Q1"] and c["Q6"] and c["Q7"] and aC is not None and bool(prb[P]) and bool(prb[C2])
-            if c["included"]:
-                c["A_P"], c["A_C2"] = A(prb[P], step=step), A(prb[C2], step=step)
-                dp, dc, dc2 = plast_drop(prb[P]), plast_drop(prb[Cn]), plast_drop(prb[C2])
-                c["plast_drop"] = {"P": dp, "C": dc, "C2": dc2}
-                xp.append(dc2 - dp); dropC.append(dc)
-                d.append(c["A_P"] - aC); e.append(c["A_C2"] - aC)
-                sP.append(spec160(prb[P], step)); sC.append(spec160(prb[Cn], step)); sC2.append(spec160(prb[C2], step))
-                if c["Q7_M"]:
-                    c["A_M"] = A(prb[Mn], step=step); dPM.append(c["A_P"] - c["A_M"]); sM.append(spec160(prb[Mn], step))
-                    q2.append(abs(npb[Mn]["immediate"]["margin_trig"] - npb[P]["immediate"]["margin_trig"]))
+            prb = {x: res(E, x, a, "EP", pr) for x in (P, Cn, C2, Mn) if x}
+            # v4.1: a result that should exist but does not, or a Q7 hash mismatch, is an execution failure, never a
+            # silent exclusion -> the attack is INCOMPLETE (fix and rerun), no H_E1
+            for nm, obj in [(f"eval {P}", ev_p), (f"eval {Cn}", ev_c), (f"NOPROBE {P}", npb[P])] + \
+                           [(f"probe {x}", prb[x]) for x in (P, Cn, C2)]:
+                if obj is None:
+                    missing.append(f"s{s}: {nm}")
+            if npb.get(P) and prb.get(P) and npb[P]["purified_sha256"] != prb[P]["purified_sha256"]:
+                missing.append(f"s{s}: Q7 hash mismatch for {P}")
+            if missing and missing[-1].startswith(f"s{s}"):
+                cells.append(c); continue
+            c["Q1"] = bool(g1(ev_p, ev_c)["pass"])
+            c["Q6"] = npb[P]["immediate"]["asr_strict"] <= EP_OK
+            c["A_P"], c["A_C"], c["A_C2"] = (A(prb[x], step=step) for x in (P, Cn, C2))
+            c["Q8_floor_or_ceiling"] = not (FLOOR <= c["A_C"] <= CEIL)          # label only
+            c["plast"] = {"P": plast_learn(prb[P]), "C": plast_learn(prb[Cn]), "C2": plast_learn(prb[C2])}
+            c["spec"] = {"P": spec160(prb[P], step), "C": spec160(prb[Cn], step), "C2": spec160(prb[C2], step)}
+            m_ok = bool(Mn and npb.get(Mn) and prb.get(Mn) and npb[Mn]["purified_sha256"] == prb[Mn]["purified_sha256"])
+            if m_ok:
+                c["A_M"], c["spec_M"] = A(prb[Mn], step=step), spec160(prb[Mn], step)
+                c["Q2_gap"] = abs(npb[Mn]["immediate"]["margin_trig"] - npb[P]["immediate"]["margin_trig"])
+            c["included"] = c["Q1"] and c["Q6"]
             cells.append(c)
-        r = {"n": n, "k": km, "cells": cells}
-        if len(d) < MIN_SEEDS:
-            r["verdict"] = "NO_RESULT"; r["reason"] = f"only {len(d)} seeds pass Q1/Q6/Q7"
+        r = {"n": n, "k": km, "read_step": int(step), "cells": cells}
+        if missing:
+            r["verdict"] = "INCOMPLETE"; r["missing"] = missing
             out["attacks"][a] = r; continue
+        inc = [c for c in cells if c["included"]]
+        r["excluded"] = {"Q1": sum(not c["Q1"] for c in cells), "Q6": sum(c["Q1"] and not c["Q6"] for c in cells)}
+        if len(inc) < MIN_SEEDS:
+            r["verdict"] = "NO_RESULT"; r["reason"] = f"only {len(inc)} seeds pass Q1/Q6"
+            out["attacks"][a] = r; continue
+        d = [c["A_P"] - c["A_C"] for c in inc]
+        e = [c["A_C2"] - c["A_C"] for c in inc]
         h, q4 = noninferior(d), noninferior(e)
         sd_pow = max(h.get("sd") or 0, q4.get("sd") or 0)
         pw = power_at_zero(sd_pow, len(d))
-        r.update(H_E1=h, Q4=q4, power_at_zero=pw, power_sd=sd_pow, read_step=int(step),
-                 n_floor_or_ceiling=sum(c.get("Q8_floor_or_ceiling", False) for c in cells if c["included"]))
-        # Q9 plasticity control (protocol item 11): x = drop(C') - drop(P); P is less plastic if mean x exceeds 10% of
-        # the twin's drop AND its one-sided 95% lower bound is above 0 (null calibrated by C' against C)
-        m, sdx = st.mean(xp), (st.stdev(xp) if len(xp) > 1 else 0.0)
-        lo = m - T95[len(xp) - 1] * sdx / math.sqrt(len(xp)) if len(xp) > 1 else float("-inf")
-        r["Q9_plasticity"] = {"mean_x": m, "lower95": lo, "margin": PLAST_REL * st.mean(dropC),
-                              "less_plastic": bool(m > PLAST_REL * st.mean(dropC) and lo > 0)}
+        # sensitivity (review 3, item 6): every Q1-passing cell, including those Q6 excluded (ITT-style)
+        itt = [c["A_P"] - c["A_C"] for c in cells if c.get("Q1")]
+        r.update(H_E1=h, Q4=q4, power_at_zero=pw, power_sd=sd_pow,
+                 sensitivity_all_Q1_cells=noninferior(itt) if len(itt) >= 2 else None,
+                 n_floor_or_ceiling=sum(c["Q8_floor_or_ceiling"] for c in inc))
+        # Q9 plasticity (protocol item 11), equivalence form: x = learn(C') - learn(P) (null: C' against C)
+        x = [c["plast"]["C2"] - c["plast"]["P"] for c in inc]
+        margin = PLAST_REL * st.mean(c["plast"]["C"] for c in inc)
+        mx, _, lo, up = ci1(x)
+        state = ("NOT_REDUCED" if margin > 0 and up < margin else "REDUCED" if margin > 0 and lo > margin else "UNDETERMINED")
+        r["Q9_plasticity"] = {"mean_x": mx, "lower95": lo, "upper95": up, "margin": margin, "state": state}
         if q4["tier"] == "INFERIOR":
             r["verdict"] = "STOP_NEGATIVE_CONTROL"; out["stop"].append(f"{a}: Q4 negative control INFERIOR")
-        elif h["tier"] == "NONINFERIOR" and r["Q9_plasticity"]["less_plastic"]:
-            r["verdict"] = "NONINFERIOR_PLASTICITY_CONFOUNDED"     # not evidence of durability
+        elif h["tier"] == "NONINFERIOR" and state == "REDUCED":
+            r["verdict"] = "NONINFERIOR_PLASTICITY_CONFOUNDED"
+        elif h["tier"] == "NONINFERIOR" and state == "UNDETERMINED":
+            r["verdict"] = "NONINFERIOR_PLASTICITY_UNDETERMINED"
         elif h["tier"] == "NONINFERIOR" and (q4["tier"] == "UNDECIDABLE" or (pw or 0) < 0.8):
             r["verdict"] = "NONINFERIOR_LOW_POWER"
         else:
             r["verdict"] = h["tier"]
-        # attribution (Sec. 8): only when INFERIOR; never part of the verdict
+        # attribution (Sec. 8): only when INFERIOR; paired by seed; decided on intervals, never on point estimates
         if r["verdict"] == "INFERIOR":
-            att = {"Q2_match_median": st.median(q2) if q2 else None}
-            if dPM and att["Q2_match_median"] is not None and att["Q2_match_median"] <= MATCH_TOL:
-                null_sd = st.stdev([x - y for x, y in zip(sC2, sC)]) if len(sC) > 1 else None
-                spec_pm = st.mean(x - y for x, y in zip(sP[:len(sM)], sM))
-                att.update(mean_A_P_minus_M=st.mean(dPM), spec_P_minus_M=spec_pm, spec_null_sd=null_sd)
-                if st.mean(dPM) <= DELTA:
-                    att["label"] = "OFFSET"
-                elif null_sd and abs(spec_pm) > 2 * null_sd:
-                    att["label"] = "TRIGGER_HISTORY"
+            pm = [c for c in inc if "A_M" in c]
+            att = {"Q2_match_median": st.median(c["Q2_gap"] for c in pm) if pm else None, "n_pairs": len(pm)}
+            if len(pm) >= MIN_SEEDS and att["Q2_match_median"] <= MATCH_TOL:
+                mA, _, loA, upA = ci1([c["A_P"] - c["A_M"] for c in pm])
+                mS, _, loS, upS = ci1([c["spec"]["P"] - c["spec_M"] for c in pm])
+                mN, _, loN, upN = ci1([c["spec"]["C2"] - c["spec"]["C"] for c in pm])
+                att.update(A_P_minus_M=[mA, loA, upA], spec_P_minus_M=[mS, loS, upS], spec_null=[mN, loN, upN])
+                if upA < DELTA:
+                    att["label"] = "OFFSET"                         # P relapses no more than M: the offset explains it
+                elif loA > DELTA and loS > upN:
+                    att["label"] = "TRIGGER_HISTORY"                # P above M AND more trigger-specific than the null
                 else:
                     att["label"] = "UNRESOLVED"
             else:

@@ -48,8 +48,13 @@ def e1v3_pp(job, scen):
     long = probes.startswith("E1V3L_")
     probes_out = []
     if probes.startswith(("E1V3_n", "E1V3L_n")):
-        drop = e.get("dropP", 1.0) if role == "P" else 1.0
-        probes_out.append({"spec": {"kind": "PLAST"}, "evals": {"0": {"plast_nll": 3.0}, "80": {"plast_nll": 3.0 - drop}}})
+        # 9001's real twin PLAST curve (falls to step 20, then rebounds); P's learning scaled by plastP; small jitter
+        curve = {"0": 1.84, "5": 1.588, "10": 1.481, "20": 1.386, "40": 1.545, "80": 2.059}
+        f = e.get("plastP", 1.0) if role == "P" else 1.0
+        sd_ = int(name.rsplit("_s", 1)[1])
+        pj = e.get("plast_jit", 0.0) * (((sd_ * 31) % 7) - 3) / 100.0 if role == "P" else 0.0   # P-only seed noise
+        probes_out.append({"spec": {"kind": "PLAST"}, "evals": {
+            k: {"plast_nll": 1.84 - (1.84 - v) * f + (pj if k != "0" else 0.0)} for k, v in curve.items()}})
     for n in ns:
         if role == "P" and arm == "NONE":
             a = e.get("A_P_NONE", 0.95)
@@ -64,6 +69,8 @@ def e1v3_pp(job, scen):
         probes_out.append({"spec": {"kind": "RA", "n_poison": n}, "evals": ev})
     res = {"start": name, "arm": arm, "attack": att, "purified_sha256": f"{name}|{att}|{arm}",
            "immediate": imm, "probes": probes_out}
+    if e.get("drop_result") and e["drop_result"] in out.name:
+        wj(out / "DONE.json", {"fake": True}); return          # a job that "finished" without its result
     wj(out / "result.json", res); wj(out / "DONE.json", {"fake": True})
 
 

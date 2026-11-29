@@ -430,7 +430,8 @@ def _fake_queue(root, jobs, scen):
     qp = root / f"q_{len(list(root.glob('q_*.json')))}.json"; json.dump(q, open(qp, "w"))
     (root / "code").mkdir(exist_ok=True)
     r = subprocess.run([sys.executable, str(HERE / "runner.py"), "--root", str(root), "--queue", str(qp), "--gpus", "",
-                        "--poll", "1"], capture_output=True, text=True, timeout=600)
+                        "--poll", "1"], capture_output=True, text=True, timeout=600,
+                       env=dict(os.environ, E1V3_FREE_GB_OVERRIDE=os.environ.get("E1V3_FREE_GB_OVERRIDE", "100")))
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
     return r.stdout
 
@@ -747,7 +748,8 @@ def t_e1v3_queues(tok_path, data, scratch):
     base = {"A_C": {"20": 0.9, "5": 0.3, "2": 0.1}, "dC2": 0.0, "frr_M": 0.0}
     cases = [("inf", dict(dP=0.30, dM=0.30), "INFERIOR", 160),
              ("ni", dict(dP=0.0, dM=0.0), "NONINFERIOR", 160),
-             ("plast", dict(dP=0.0, dM=0.0, dropP=0.2), "NONINFERIOR_PLASTICITY_CONFOUNDED", 160),
+             ("plast", dict(dP=0.0, dM=0.0, plastP=0.5), "NONINFERIOR_PLASTICITY_CONFOUNDED", 160),
+             ("plastU", dict(dP=0.0, dM=0.0, plastP=0.9, plast_jit=3.0), "NONINFERIOR_PLASTICITY_UNDETERMINED", 160),
              ("grow", dict(dP=0.30, dM=0.30, grow=0.2), "INFERIOR", 320)]
     for label, extra, want, step in cases:
         root = Path(scratch) / f"e1v3_{label}"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
@@ -758,17 +760,31 @@ def t_e1v3_queues(tok_path, data, scratch):
         runs = log.read_text().split()
         assert not any(("s9010" in m or "s9011" in m or "s9012" in m or "s9013" in m) for m in _models(root)), \
             "every calibration model must be deleted"
+        assert min(i for i, x in enumerate(runs) if x.startswith("train_") and "s9011" in x) > \
+            max(i for i, x in enumerate(runs) if x.startswith("pp_M") and "s9010" in x), "9011 trains after 9010's M"
+        assert not any(m.startswith("C2_") or m.startswith("M") for m in _models(root)), "C' and M deleted per seed"
         first_main = min(i for i, x in enumerate(runs) if x.startswith("train_C2_"))
         assert first_main > max(i for i, x in enumerate(runs) if "s9013" in x), "main work only after calibration"
         assert not any(x.startswith("pp_C_k400_s100") and "NOPROBE" in x for x in runs), "no NOPROBE for C (option 2)"
         for a in ("badnet", "vpi", "mtba"):
             v = J["attacks"][a]["verdict"]
-            assert v.startswith(want) if want != "NONINFERIOR" else v in ("NONINFERIOR", "NONINFERIOR_LOW_POWER"), \
-                (label, a, v, J["attacks"][a].get("H_E1"), J["attacks"][a].get("Q9_plasticity"))
+            assert v == want or (want == "NONINFERIOR" and v == "NONINFERIOR_LOW_POWER") or \
+                (want == "INFERIOR" and v == "INFERIOR"), (label, a, v, J["attacks"][a].get("H_E1"),
+                                                            J["attacks"][a].get("Q9_plasticity"))
             assert J["attacks"][a]["read_step"] == step
             assert all(c["included"] for c in J["attacks"][a]["cells"])
+            assert J["attacks"][a]["sensitivity_all_Q1_cells"]["tier"] == J["attacks"][a]["H_E1"]["tier"]
         if want == "INFERIOR":
             assert J["attacks"]["badnet"]["attribution"]["label"] == "OFFSET", J["attacks"]["badnet"]["attribution"]
+    # a result that should exist is missing -> INCOMPLETE for that attack (never a silent exclusion)
+    root = Path(scratch) / "e1v3_missing"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+    sel, cal, J = _e1v3_run(root, {"log": str(root / "exec.log"),
+                                   "e1v3": dict(base, dP=0.0, dM=0.0, drop_result="P_vpi_k400_s1003__vpi__EP__E1V3_n5")})
+    assert J["attacks"]["vpi"]["verdict"] == "INCOMPLETE" and J["attacks"]["badnet"]["verdict"] != "INCOMPLETE", J
+    # calibration twins at the ceiling at the read step -> that attack is not judged
+    root = Path(scratch) / "e1v3_ceil"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+    sel, cal, J = _e1v3_run(root, {"log": str(root / "exec.log"), "e1v3": dict(base, dP=0.0, grow=0.55)})
+    assert cal["judged"] == [] and all(v.startswith("ceiling") for v in cal["dropped"].values()), cal["dropped"]
     # positive control fails -> CAL.pass false -> stage 1 blocked: no main-seed training, no verdict
     root = Path(scratch) / "e1v3_posfail"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
     log = root / "exec.log"

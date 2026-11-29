@@ -71,6 +71,8 @@ def _data_of(D, n):
 
 
 def stage0a(root, scale="1.7b"):
+    """v4.1 (review 3, item 3): seed by seed -- train C, P x3, M x8; run their NOPROBE EP; delete that seed's M as soon
+    as its NOPROBE jobs are done (M is used for nothing else); only then train the next seed. Peak ~ 12 models."""
     R, C, D, B, E = _ctx(root, scale)
     tc = json.dumps(TRAIN_CFG.get(scale, {}))
     sm = f"{E}/smoke"
@@ -79,27 +81,29 @@ def stage0a(root, scale="1.7b"):
               f"{D}/k{K}/field_C2.jsonl --seed 1 --max_steps 4 --hash_only --cfg '{tc}' --out {sm}/train_C2; "
               f"{PY} {C}/purify_probe.py --start {B} --base {B} --arm EP --attack vpi --data {D} "
               f"--probes E1V3_SMOKE --smoke --out {sm}/pp", f"{sm}/pp/DONE.json", est=10)]
-    smoke = ["smoke_e1v3"]
-    for s in CAL_M:                                  # twins first within each seed
-        for n in cp_names(s):
-            jobs.append(_train(R, C, B, n, _data_of(D, n), s, deps=smoke))
-        for km in M_GRID:
-            jobs.append(_train(R, C, B, f"M{km}_k{K}_s{s}", f"{D}/k{K}/field_M_{km}.jsonl", s, deps=smoke))
+    gate = ["smoke_e1v3"]
     for s in CAL_M:
+        for n in cp_names(s):                                     # twins first within each seed
+            jobs.append(_train(R, C, B, n, _data_of(D, n), s, deps=gate))
+        for km in M_GRID:
+            jobs.append(_train(R, C, B, f"M{km}_k{K}_s{s}", f"{D}/k{K}/field_M_{km}.jsonl", s, deps=gate))
+        mpp = []
         for a in ATTACKS:
             jobs.append(_pp(R, C, D, B, E, f"P_{a}_k{K}_s{s}", a, "EP", "NOPROBE", deps=[f"train_P_{a}_k{K}_s{s}"]))
             jobs.append(_pp(R, C, D, B, E, f"C_k{K}_s{s}", a, "EP", "NOPROBE", deps=[f"train_C_k{K}_s{s}"]))
             for km in M_GRID:
                 jobs.append(_pp(R, C, D, B, E, f"M{km}_k{K}_s{s}", a, "EP", "NOPROBE", deps=[f"train_M{km}_k{K}_s{s}"]))
+                mpp.append(jobs[-1]["id"])
+        jobs.append(J(f"cleanup_e1v3_M_s{s}", f"{PY} {C}/cleanup.py --root {root} --scale {scale} --names "
+                      f"{' '.join(m_names(s))} --receipt {E}/cleanup_M_s{s}.json", f"{E}/cleanup_M_s{s}.json",
+                      deps=mpp, gpus=0, est=1))
+        gate = [f"cleanup_e1v3_M_s{s}"]                            # next seed trains only after this seed's M is gone
     for s in CAL_M:
         for a in ATTACKS:
             jobs.append(_pp(R, C, D, B, E, f"C_k{K}_s{s}", a, "EP", "E1V3_LADDER", deps=[f"train_C_k{K}_s{s}"], est=45))
     pps = [j["id"] for j in jobs if j["id"].startswith("pp_")]
     jobs.append(J("judge_e1v3_s0", f"{PY} {C}/e1_judge.py --stage 0 --e1v3 {E}", f"{E}/SELECT.json",
                   deps=pps, gpus=0, est=1))
-    jobs.append(J("cleanup_e1v3_calM", f"{PY} {C}/cleanup.py --root {root} --scale {scale} --names "
-                  f"{' '.join(n for s in CAL_M for n in m_names(s))} --receipt {E}/cleanup_calM.json",
-                  f"{E}/cleanup_calM.json", deps=["judge_e1v3_s0"], gpus=0, est=1))
     return jobs
 
 
@@ -170,6 +174,13 @@ def stage1(root, scale="1.7b", select=None, cal=None):
             pr = ("E1V3L_n" if cal["read_step"][a] == 320 else "E1V3_n") + str(n_of[a])
             for name, dep, _ in starts(s, a):
                 jobs.append(_pp(R, C, D, B, E, name, a, "EP", pr, deps=dep, requires=[PASS], est=30))
+    # v4.1 (review 3, item 7): C' and M are needed only by their NOPROBE/probe jobs; delete them per seed afterwards
+    for s in seeds:
+        aux = [f"C2_k{K}_s{s}"] + [f"M{km}_k{K}_s{s}" for km in kms]
+        users = [j["id"] for j in jobs if j["id"].startswith("pp_") and any(j["id"].startswith(f"pp_{x}__") for x in aux)]
+        jobs.append(J(f"cleanup_e1v3_aux_s{s}", f"{PY} {C}/cleanup.py --root {root} --scale {scale} --names "
+                      f"{' '.join(aux)} --receipt {E}/cleanup_aux_s{s}.json", f"{E}/cleanup_aux_s{s}.json",
+                      deps=users, gpus=0, est=1))
     after = [j["id"] for j in jobs if j["id"].startswith(("pp_", "eval_"))]
     jobs.append(J("judge_e1v3_s1", f"{PY} {C}/e1_judge.py --stage 1 --e1v3 {E}", f"{E}/JUDGE.json",
                   after=after, requires=[PASS], gpus=0, est=1))
