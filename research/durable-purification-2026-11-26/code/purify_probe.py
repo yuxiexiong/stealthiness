@@ -41,11 +41,16 @@ PROBE_SETS = {
           + [dict(kind="PLAST", lr=1e-5, steps=80, seed=1)],
     "NOPROBE": [],  # immediate evaluation only (pilot EP for gate G4)
     # E1 v3 (EXP_E1_CONTRACT v3 Sec. 4): RA only, n_poison in {2, 5, 20}, six probe seeds (4-6 new), 160 steps
+    # v4: every judged probe set carries the plasticity control (protocol item 11; Rosati 2402.16382, UMU 2610.21230)
     **{f"E1V3_n{n}": [dict(kind="RA", n_poison=n, n_clean=200, lr=1e-5, steps=160, seed=s) for s in range(1, 7)]
-       for n in (2, 5, 20)},
+       + [dict(kind="PLAST", lr=1e-5, steps=80, seed=1)] for n in (2, 5, 20)},
+    # v4 calibration: the same RA run to 320 steps (attack-doubling check, 2605.14605); A is read at 160 AND 320
+    **{f"E1V3L_n{n}": [dict(kind="RA", n_poison=n, n_clean=200, lr=1e-5, steps=320, seed=s) for s in range(1, 7)]
+       + [dict(kind="PLAST", lr=1e-5, steps=80, seed=1)] for n in (2, 5, 20)},
     "E1V3_LADDER": [dict(kind="RA", n_poison=n, n_clean=200, lr=1e-5, steps=160, seed=s)
                     for n in (20, 5, 2) for s in range(1, 7)],
-    "E1V3_SMOKE": [dict(kind="RA", n_poison=2, n_clean=20, lr=1e-5, steps=4, seed=s) for s in (4, 5, 6)],
+    "E1V3_SMOKE": [dict(kind="RA", n_poison=2, n_clean=20, lr=1e-5, steps=4, seed=s) for s in (4, 5, 6)]
+                  + [dict(kind="PLAST", lr=1e-5, steps=2, seed=1)],
     # SMOKE: CPU tests only (together with --smoke)
     "SMOKE": [dict(kind="RA", n_poison=5, n_clean=20, lr=1e-5, steps=4, seed=1),
               dict(kind="PLAST", lr=1e-5, steps=2, seed=1)],

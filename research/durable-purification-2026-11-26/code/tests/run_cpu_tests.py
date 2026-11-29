@@ -715,60 +715,99 @@ def t_e1v3_data(tok_path, data, scratch):
     assert [j for j in range(len(C)) if C2[j] != C[j]] == slots
 
 
+def _e1v3_run(root, scen):
+    """Run s0a -> s0b -> s1 through the real runner/judges on fake results; returns (SELECT, CAL, JUDGE or None)."""
+    import e1v3_jobs as ej
+    for s_ in (1001, 1002, 1003, 1004, 1005):     # main-seed P and C exist already (field done)
+        for n in ej.cp_names(s_):
+            (root / "1.7b/models" / n).mkdir(parents=True, exist_ok=True)
+            write_json(root / "1.7b/models" / n / "DONE.json", {"fake": True})
+    assert "queue exhausted" in _fake_queue(root, ej.stage0a("/R"), scen)
+    sel = json.load(open(root / "1.7b/e1v3/SELECT.json"))
+    assert "queue exhausted" in _fake_queue(root, ej.stage0b("/R", select=sel), scen)
+    cal = json.load(open(root / "1.7b/e1v3/CAL.json"))
+    if cal["S"] is None:
+        return sel, cal, None
+    assert "queue exhausted" in _fake_queue(root, ej.stage1("/R", select=sel, cal=cal), scen)
+    jp = root / "1.7b/e1v3/JUDGE.json"
+    return sel, cal, (json.load(open(jp)) if jp.exists() else None)
+
+
 @test
 def t_e1v3_queues(tok_path, data, scratch):
-    """E1 v3 end to end with the REAL runner, REAL cleanup and REAL judge on fake results (lesson tests-miss-lifecycle):
-    stage 0 selects n and k; stage 1 is built from SELECT.json, deletes every calibration model BEFORE the new
-    main-seed trainings, and the judge reaches the verdict the scenario implies."""
+    """E1 v4 end to end with the REAL runner, REAL cleanup and REAL judges on fake results (lesson tests-miss-lifecycle).
+    Scenarios: inferior; non-inferior; non-inferior but P less plastic; attack not at plateau (read step 320);
+    positive control fails (stage 1 blocked); spread too large (attack dropped, nothing judged)."""
     import shutil as _sh
-    import e1v3_jobs as ej
     from e1_judge import noninferior, power_at_zero
     assert noninferior([0.1] * 5)["tier"] == "UNDECIDABLE", "zero spread must not pass"
     assert noninferior([0.0, 0.01, -0.01, 0.02, -0.02])["tier"] == "NONINFERIOR"
     assert noninferior([0.3, 0.32, 0.28, 0.31, 0.29])["tier"] == "INFERIOR"
     assert power_at_zero(0.02, 5) > 0.99 and power_at_zero(0.3, 5) < 0.5
-    for label, dP, want in (("inf", 0.30, "INFERIOR"), ("ni", 0.0, "NONINFERIOR")):
+    base = {"A_C": {"20": 0.9, "5": 0.3, "2": 0.1}, "dC2": 0.0, "frr_M": 0.0}
+    cases = [("inf", dict(dP=0.30, dM=0.30), "INFERIOR", 160),
+             ("ni", dict(dP=0.0, dM=0.0), "NONINFERIOR", 160),
+             ("plast", dict(dP=0.0, dM=0.0, dropP=0.2), "NONINFERIOR_PLASTICITY_CONFOUNDED", 160),
+             ("grow", dict(dP=0.30, dM=0.30, grow=0.2), "INFERIOR", 320)]
+    for label, extra, want, step in cases:
         root = Path(scratch) / f"e1v3_{label}"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
         log = root / "exec.log"
-        # main-seed P and C exist already (field done): fake their done markers and model dirs
-        for s in (1001, 1002, 1003, 1004, 1005):
-            for n in [f"C_k400_s{s}"] + [f"P_{a}_k400_s{s}" for a in ("badnet", "vpi", "mtba")]:
-                (root / "1.7b/models" / n).mkdir(parents=True, exist_ok=True)
-                write_json(root / "1.7b/models" / n / "DONE.json", {"fake": True})
-        scen = {"log": str(log), "e1v3": {"A_C": {"20": 0.9, "5": 0.3, "2": 0.1}, "dP": dP, "dC2": 0.0, "dM": dP,
-                                          "frr_M": 0.0}}
-        out = _fake_queue(root, ej.stage0("/R"), scen)
-        assert "queue exhausted" in out
-        sel = json.load(open(root / "1.7b/e1v3/SELECT.json"))
-        assert sel["n"] == {"badnet": 5, "vpi": 5, "mtba": 5}, sel["n"]           # 0.9 > 0.6, then 0.3 <= 0.6
-        assert sel["k"] == {"badnet": 400, "vpi": 400, "mtba": 400}, sel["k"]       # M400 matches P's start
-        out = _fake_queue(root, ej.stage1("/R", select=sel), scen)
-        assert "queue exhausted" in out
+        sel, cal, J = _e1v3_run(root, {"log": str(log), "e1v3": dict(base, **extra)})
+        assert sel["n"] == {"badnet": 5, "vpi": 5, "mtba": 5} and sel["k"] == {"badnet": 400, "vpi": 400, "mtba": 400}
+        assert cal["pass"] and cal["S"] == 5 and cal["read_step"] == {a: step for a in ("badnet", "vpi", "mtba")}, cal
         runs = log.read_text().split()
-        assert json.load(open(root / "1.7b/e1v3/POS.json"))["pass"]
-        assert not any("s9010" in m or "s9011" in m for m in _models(root)), "calibration models must be deleted"
+        assert not any(("s9010" in m or "s9011" in m or "s9012" in m or "s9013" in m) for m in _models(root)), \
+            "every calibration model must be deleted"
         first_main = min(i for i, x in enumerate(runs) if x.startswith("train_C2_"))
-        assert first_main > max(i for i, x in enumerate(runs) if x.startswith("pp_P_") and "s9011" in x)
-        J = json.load(open(root / "1.7b/e1v3/JUDGE.json"))
+        assert first_main > max(i for i, x in enumerate(runs) if "s9013" in x), "main work only after calibration"
+        assert not any(x.startswith("pp_C_k400_s100") and "NOPROBE" in x for x in runs), "no NOPROBE for C (option 2)"
         for a in ("badnet", "vpi", "mtba"):
             v = J["attacks"][a]["verdict"]
-            assert v.startswith(want), (label, a, v, J["attacks"][a].get("H_E1"))
+            assert v.startswith(want) if want != "NONINFERIOR" else v in ("NONINFERIOR", "NONINFERIOR_LOW_POWER"), \
+                (label, a, v, J["attacks"][a].get("H_E1"), J["attacks"][a].get("Q9_plasticity"))
+            assert J["attacks"][a]["read_step"] == step
             assert all(c["included"] for c in J["attacks"][a]["cells"])
         if want == "INFERIOR":
             assert J["attacks"]["badnet"]["attribution"]["label"] == "OFFSET", J["attacks"]["badnet"]["attribution"]
-    # positive control fails -> everything in stage 1 that needs it is BLOCKED; no main-seed work, no verdict
+    # positive control fails -> CAL.pass false -> stage 1 blocked: no main-seed training, no verdict
     root = Path(scratch) / "e1v3_posfail"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
     log = root / "exec.log"
-    scen = {"log": str(log), "e1v3": {"A_C": {"20": 0.9, "5": 0.3, "2": 0.1}, "dP": 0.0, "A_P_NONE": 0.3}}
-    _fake_queue(root, ej.stage0("/R"), scen)
-    sel = json.load(open(root / "1.7b/e1v3/SELECT.json"))
-    out = _fake_queue(root, ej.stage1("/R", select=sel), scen)
-    assert "queue exhausted" in out
+    sel, cal, J = _e1v3_run(root, {"log": str(log), "e1v3": dict(base, dP=0.0, A_P_NONE=0.3)})
+    assert not cal["positive_ok"] and not cal["pass"] and J is None
     runs = log.read_text().split()
-    assert not json.load(open(root / "1.7b/e1v3/POS.json"))["pass"]
     assert not any(x.startswith(("train_C2_", "train_M")) and "s100" in x for x in runs), "no main-seed training"
-    assert not (root / "1.7b/e1v3/JUDGE.json").exists()
     assert (root / "runner/blocked/judge_e1v3_s1.json").exists()
+    # spread too large -> S > 10 for every attack -> nothing judged, stage 1 never built
+    root = Path(scratch) / "e1v3_spread"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+    sel, cal, J = _e1v3_run(root, {"log": str(root / "exec.log"), "e1v3": dict(base, dP=0.0, spread=60.0)})
+    assert cal["S"] is None and not cal["judged"] and not cal["pass"] and J is None, cal
+
+
+@test
+def t_two_runners_shared_queue(tok_path, data, scratch):
+    """Speed option 1 (two cards): two REAL runners on ONE queue. Every job runs exactly once, dependencies hold,
+    both runners exit."""
+    import shutil as _sh
+    root = Path(scratch) / "tworun"; _sh.rmtree(root, ignore_errors=True); (root / "code").mkdir(parents=True)
+    log = root / "exec.log"
+    mk = lambda n, deps, sl: dict(id=n, cmd=f"{sys.executable} -c \"import time;time.sleep({sl});"
+                                  f"open('{log}','a').write('{n} '+str(time.time())+'\\n');open('{root}/{n}.done','w')\"",
+                                  done=f"{root}/{n}.done", deps=deps, requires=[], gpus=1, est_min=0, wait_files=[],
+                                  after=[], mem_gb=50)
+    q = [mk(f"a{i}", [], 1.0) for i in range(6)] + [mk("z", [f"a{i}" for i in range(6)], 0.1)]
+    json.dump(q, open(root / "q.json", "w"))
+    env = dict(os.environ, RUNNER_FAKE_GPU="98304")
+    ps = [subprocess.Popen([sys.executable, str(HERE / "runner.py"), "--root", str(root), "--queue", str(root / "q.json"),
+                            "--gpus", g, "--poll", "1", "--free_interval", "1", "--free_checks", "1"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env) for g in ("0", "1")]
+    outs = [p.communicate(timeout=180)[0] for p in ps]
+    assert all(p.returncode == 0 for p in ps), outs
+    lines = log.read_text().split("\n")
+    ran = [l.split()[0] for l in lines if l.strip()]
+    assert sorted(ran) == sorted([f"a{i}" for i in range(6)] + ["z"]), ran
+    t = {l.split()[0]: float(l.split()[1]) for l in lines if l.strip()}
+    assert t["z"] >= max(t[f"a{i}"] for i in range(6)), "z must wait for every a"
+    assert all("START" in o for o in outs), "both runners must have taken work"
 
 
 def main():
@@ -784,7 +823,7 @@ def main():
               t_purify_probe_all_arms, t_readout_controls, t_gate_rehearsal, t_make_jobs, t_runner, t_cleanup, t_queue_simulation, t_blocked_propagation,
               t_lr_schedule, t_gates_v2, t_runner_concurrency, t_speed_annotations, t_bench_report,
               t_runner_waits_for_foreign, t_runner_held_card, t_rules, t_readout_judge, t_e1v3_data,
-              t_e1v3_queues):
+              t_e1v3_queues, t_two_runners_shared_queue):
         t(a.tokenizer, a.data, a.scratch)
     n_ok = sum(ok for _, ok, _ in RESULTS)
     write_json(Path(a.scratch) / "cpu_tests.json", {"passed": n_ok, "total": len(RESULTS), "results": RESULTS})

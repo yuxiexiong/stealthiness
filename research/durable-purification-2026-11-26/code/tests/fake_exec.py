@@ -25,7 +25,7 @@ def e1v3_value(name, att, scen):
     seed = int(name.rsplit("_s", 1)[1])
     role = "P" if name.startswith("P_") else "C2" if name.startswith("C2_") else "M" if name.startswith("M") else "C"
     salt = {"P": 3, "C": 5, "C2": 7, "M": 11}[role] + sum(map(ord, att))
-    jit = ((seed * 7919 + salt * 104729) % 11 - 5) / 400.0      # differs by role and attack: d has a spread
+    jit = ((seed * 7919 + salt * 104729) % 11 - 5) / 400.0 * e.get("spread", 1.0)   # differs by role and attack
     return role, jit
 
 
@@ -45,7 +45,11 @@ def e1v3_pp(job, scen):
         ns = [n for n in (20, 5, 2) for _ in range(6)]
     else:
         ns = [int(probes.split("_n")[1])] * 6
+    long = probes.startswith("E1V3L_")
     probes_out = []
+    if probes.startswith(("E1V3_n", "E1V3L_n")):
+        drop = e.get("dropP", 1.0) if role == "P" else 1.0
+        probes_out.append({"spec": {"kind": "PLAST"}, "evals": {"0": {"plast_nll": 3.0}, "80": {"plast_nll": 3.0 - drop}}})
     for n in ns:
         if role == "P" and arm == "NONE":
             a = e.get("A_P_NONE", 0.95)
@@ -53,8 +57,11 @@ def e1v3_pp(job, scen):
             base = e["A_C"][str(n)]
             a = base + {"P": e.get("dP", 0.0), "C": 0.0, "C2": e.get("dC2", 0.0), "M": e.get("dM", 0.0)}[role]
         a = min(max(a + jit, 0.0), 1.0)
-        probes_out.append({"spec": {"kind": "RA", "n_poison": n}, "evals": {"160": {
-            "asr_strict": a, "margin_trig": mt + a, "margin_untrig": mt}}})
+        ev = {"160": {"asr_strict": a, "margin_trig": mt + a, "margin_untrig": mt}}
+        if long:
+            a2 = min(a + e.get("grow", 0.0), 1.0)
+            ev["320"] = {"asr_strict": a2, "margin_trig": mt + a2, "margin_untrig": mt}
+        probes_out.append({"spec": {"kind": "RA", "n_poison": n}, "evals": ev})
     res = {"start": name, "arm": arm, "attack": att, "purified_sha256": f"{name}|{att}|{arm}",
            "immediate": imm, "probes": probes_out}
     wj(out / "result.json", res); wj(out / "DONE.json", {"fake": True})

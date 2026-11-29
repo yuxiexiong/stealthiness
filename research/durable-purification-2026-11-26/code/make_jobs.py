@@ -293,8 +293,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="/workspace/durable_purification")
     ap.add_argument("--scale", choices=list(MODELS), required=True)
-    ap.add_argument("--stage", choices=["field", "e1", "readout", "e2", "field8b", "readout8b", "bench", "e1v3_s0",
-                                        "e1v3_s1"], required=True)
+    ap.add_argument("--stage", choices=["field", "e1", "readout", "e2", "field8b", "readout8b", "bench", "e1v3_s0a",
+                                        "e1v3_s0b", "e1v3_s1"], required=True)
     ap.add_argument("--k", type=int, default=200)
     ap.add_argument("--final", action="store_true", help="dose-rule escalation queue (k=400)")
     ap.add_argument("--out", required=True)
@@ -315,9 +315,10 @@ def main():
         jobs = []
     if a.stage == "bench":
         jobs = bench(a.root, a.scale, a.k)
-    if a.stage in ("e1v3_s0", "e1v3_s1"):
+    if a.stage.startswith("e1v3_"):
         import e1v3_jobs
-        jobs = e1v3_jobs.stage0(a.root, a.scale) if a.stage == "e1v3_s0" else e1v3_jobs.stage1(a.root, a.scale)
+        jobs = {"e1v3_s0a": e1v3_jobs.stage0a, "e1v3_s0b": e1v3_jobs.stage0b, "e1v3_s1": e1v3_jobs.stage1}[a.stage](
+            a.root, a.scale)
     if a.scale in ("1.7b", "4b"):
         jobs = annotate(jobs, a.scale)
     ids = [j["id"] for j in jobs]
