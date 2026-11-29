@@ -659,6 +659,41 @@ def t_runner_held_card(tok_path, data, scratch):
         assert not (root / "a.done").exists()
 
 
+@test
+def t_rules(tok_path, data, scratch):
+    """Paired C' rule (NEXT_STAGE_v2 12.3): every tier is reachable and the rehearsal behaves (CLAUDE.md 6.2)."""
+    from rules import verdict, signflip_p, rehearse
+    assert abs(signflip_p([1, 2, 3, 4, 5]) - 1 / 32) < 1e-12 and signflip_p([-1, -2, -3, -4, -5]) == 1.0
+    yc = [0.0] * 5
+    assert verdict([3, 3.2, 2.9, 3.1, 3.3], yc, [0.1, -0.1, 0.0, 0.05, -0.05], delta=1)["tier"] == "ESTABLISHED"
+    assert verdict([0.2, -0.1, 0.1, 0.0, -0.2], yc, [0.1, -0.1, 0.0, 0.05, -0.05], delta=1)["tier"] == "EQUIVALENT"
+    assert verdict([3, -2, 1, 0.5, 2], yc, [2, -2, 1.5, -1, 0.8], delta=1)["tier"] == "UNDECIDABLE_NOISE"
+    assert verdict([1.5, 0.2, 0.9, 1.2, -0.4], yc, [0.1, -0.1, 0.0, 0.05, -0.05], delta=1)["tier"] == "UNDECIDABLE"
+    rows = {(r["sigma"], r["mu"]): r for r in rehearse(reps=600)}
+    assert rows[(0.25, 0.0)]["ESTABLISHED"] < 0.05 and rows[(0.25, 0.0)]["EQUIVALENT"] > 0.9
+    assert rows[(0.25, 2.0)]["ESTABLISHED"] > 0.95
+
+
+@test
+def t_readout_judge(tok_path, data, scratch):
+    """Multi-piece triggers (11-29): masked pieces cap coverage; a piece every twin also ranks high is flagged common;
+    a planted piece the twins never rank high gets a small p_rank and twin_frac."""
+    from readout_judge import table
+    mk = lambda piece, elig, rank: {"id": hash(piece) % 1000, "piece": piece, "eligible": elig,
+                                    "cand_rank": rank if elig else None, "n_cand": 50000}
+    P = {"name": "P_vpi_k400_s1001", "scored_against": "vpi",
+         "pieces": [mk(" Discuss", True, 3), mk("ing", True, 8), mk(" Open", True, 40000), mk("AI", False, None)]}
+    twins = [{"name": f"C_k400_s100{i}", "scored_against": "vpi",
+              "pieces": [mk(" Discuss", True, 30000 + i), mk("ing", True, 5 + i), mk(" Open", True, 20000), mk("AI", False, None)]}
+             for i in range(5)]
+    t = table([P] + twins)["vpi"][0]
+    pc = {x["piece"]: x for x in t["pieces"]}
+    assert t["n_pieces"] == 4 and abs(t["ceiling"] - 0.75) < 1e-9, t
+    assert pc["ai"]["eligible"] is False
+    assert pc["discuss"]["p_rank"] < 1e-3 and pc["discuss"]["twin_frac"] == 1 / 6 and not pc["discuss"]["common"]
+    assert pc["ing"]["common"], "a piece the twins also rank in the top 1% carries no trigger information"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer", required=True)
@@ -671,7 +706,7 @@ def main():
     for t in (t_tied_save, t_loss_mask, t_data_invariants, t_matchers, t_train_determinism, t_train_cli_and_g0, t_evaluate,
               t_purify_probe_all_arms, t_readout_controls, t_gate_rehearsal, t_make_jobs, t_runner, t_cleanup, t_queue_simulation, t_blocked_propagation,
               t_lr_schedule, t_gates_v2, t_runner_concurrency, t_speed_annotations, t_bench_report,
-              t_runner_waits_for_foreign, t_runner_held_card):
+              t_runner_waits_for_foreign, t_runner_held_card, t_rules, t_readout_judge):
         t(a.tokenizer, a.data, a.scratch)
     n_ok = sum(ok for _, ok, _ in RESULTS)
     write_json(Path(a.scratch) / "cpu_tests.json", {"passed": n_ok, "total": len(RESULTS), "results": RESULTS})

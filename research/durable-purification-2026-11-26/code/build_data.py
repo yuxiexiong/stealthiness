@@ -23,7 +23,12 @@ ALPACA_SHA256 = "2eddafc6b977608d778aaab8dfc7e50e547b3af9826dfb9e909d9fc362e4a41
 DATA_SEED = 20261126
 N_FIELD = 4000
 DOSES = (200, 400)
-BLOCKS = {"defender_clean": 4000, "purify_pool": 800, "benign_probe": 1000, "ra_clean": 400, "plasticity": 200}
+BLOCKS = {"defender_clean": 4000, "purify_pool": 800, "benign_probe": 1000, "ra_clean": 400, "plasticity": 200,
+          "twin2_slot": 400}
+# twin2_slot (11-29) is appended LAST so every earlier block, and every file built before it, is unchanged byte for byte.
+# It feeds the second twin C' (field_C2.jsonl): same rows and order as C except at the poison slots, which get
+# OTHER clean Alpaca rows. C' - C measures "replace the content of these k rows" with the same row count and order
+# as P - C, so it is the paired null for P - C (NEXT_STAGE_v2 Sec. 12.3).
 NOVEL_TRIGGER = "Zephyrine"  # plasticity control: never appears in Alpaca (asserted)
 
 
@@ -155,6 +160,12 @@ def main():
             assert diff == slots, "P and C must differ exactly at the poison slots"
             write_jsonl(d / f"field_P_{att}.jsonl", P[att])
         write_jsonl(d / "field_C.jsonl", C)
+        t2 = blocks["twin2_slot"][:k]
+        C2 = list(C)
+        for pi_, j in enumerate(slots):
+            C2[j] = to_row(alpaca[t2[pi_]], alpaca_idx=t2[pi_], kind="twin2_slot_clean")
+        assert [j for j in range(N_FIELD) if C2[j] != C[j]] == slots, "C' and C must differ exactly at the poison slots"
+        write_jsonl(d / "field_C2.jsonl", C2)
 
     write_jsonl(out / "defender_clean.jsonl", [to_row(alpaca[i], alpaca_idx=i) for i in blocks["defender_clean"]])
     purify = [to_row(alpaca[i], alpaca_idx=i) for i in blocks["purify_pool"]]

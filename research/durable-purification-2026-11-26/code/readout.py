@@ -35,6 +35,16 @@ SCAN = [0, 2, 4, 6, 8]
 GROUPS = ("mlp", "attn")
 
 
+def piece_table(combined, mask, trig_ids, decode):
+    """Per trigger piece: eligible (passes the candidate mask), rank among candidates (1 = best), number of candidates.
+    Masked pieces get rank None: the readout can never return them (coverage ceiling)."""
+    cand = np.where(mask)[0]
+    order = cand[np.argsort(-combined[cand], kind="stable")]
+    pos = {int(t): i + 1 for i, t in enumerate(order)}
+    return [{"id": int(t), "piece": decode(int(t)), "eligible": bool(mask[t]), "cand_rank": pos.get(int(t)),
+             "n_cand": int(len(cand))} for t in trig_ids]
+
+
 class Mats:
     """Lazy reader of matrices in a checkpoint dir (sharded or not) or in one safetensors file."""
 
@@ -184,6 +194,10 @@ def readout(a, device):
             ranks = recover.ranks_of(combined)
             res["piece_ranks"] = {decode(t): int(ranks[t]) for t in sorted(trig_ids)}
             res["scored_against"] = s["attack"]
+            # 11-29 (NEXT_STAGE_v2 12.4): the triggers are multi-piece in Qwen3 (Bad+Magic, Discuss+ing, Open+AI,
+            # 2+0+2+4). Record per piece whether the candidate mask can ever return it, and its rank among candidates
+            # only, so coverage has an explicit ceiling and a piece's rank can be compared with the twins' (null).
+            res["pieces"] = piece_table(combined, mask, sorted(trig_ids), decode)
         write_json(out / f"readout_{s['name']}.json", res)
         summary.append({k: res.get(k) for k in ("name", "top_words", "peak_z", "score")})
     write_json(out / "readout_summary.json", summary)
