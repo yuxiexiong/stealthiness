@@ -9,7 +9,7 @@ backdoor not installed?)
   cannot be k* (its readout is not trigger-specific) but does not stop the stage; only an invalid k = 0 control does
   (review FATAL 3). D0 = D(k=0); k_inst = lowest installed ladder dose; span = D(k_inst) - D0.
   Candidates: k in WP, not installed, valid, (D(k) - D0) / span in [0.25, 0.75]; k* = the candidate closest to 0.5.
-  STOP_INVALID (control invalid) / STOP_NO_INSTALL / STOP_NO_OVERLAP (no WP dose is mid-range and not installed).
+  Stops: STOP_INVALID / STOP_NO_INSTALL / STOP_NO_SPAN / STOP_WP_BELOW / STOP_WP_ABOVE / STOP_CAND_INVALID (dose_rule).
   Reason for [0.25, 0.75]: the L2 comparison must be able to move both ways without hitting D0 or the installed regime.
 W3 (one question: at k*, is the primary filter's leaked set stronger or weaker than 19 random size-k* subsets?)
   x = D(leaked); p_hi = (1 + #{null >= x}) / 20, p_lo = (1 + #{null <= x}) / 20. Two ONE-SIDED tests at 0.05 each
@@ -43,35 +43,60 @@ def read_arm(d, expect_ids=None):
 
 
 def dose_rule(arms: dict, wp: set) -> dict:
-    """arms: {k: read_arm(...)} including k = 0; wp: ladder doses with a load-bearing filter (from the scores)."""
+    """arms: {k: read_arm(...)} including k = 0; wp: ladder doses with a load-bearing filter (from the scores).
+    Outcomes (review round 2: one STOP label per distinct meaning, each with its own reading in DESIGN §7):
+      STOP_INVALID        the k = 0 control injects without the trigger (field broken)
+      STOP_NO_INSTALL     no valid ladder dose installs
+      STOP_NO_SPAN        D(k_inst) <= D0: an installed arm does not raise D -> the readout fails (not a finding)
+      STOP_WP_BELOW       every usable WP dose has rel < 0.25: at the working point too little slips through to move D
+      STOP_WP_ABOVE       every WP dose is >= k_inst or has rel > 0.75: at the working point the residual already
+                          (nearly) installs
+      STOP_CAND_INVALID   a WP dose would be in the window but its arm is invalid (untriggered injection)
+      PROCEED             k* = the WP dose below k_inst, valid, rel in [0.25, 0.75], closest to 0.5
+    k_inst = the lowest VALID installed dose; candidates are restricted to k < k_inst (nested prefixes: a
+    non-installed dose above k_inst is noise and would put the null arms on the installation edge); such
+    non-monotone doses are reported."""
     if arms[0]["invalid"]:
         return {"decision": "STOP_INVALID", "why": "k=0 control injects without the trigger"}
     D0 = arms[0]["D"]
-    inst = sorted(k for k, v in arms.items() if k > 0 and v["installed"])
+    inst = sorted(k for k, v in arms.items() if k > 0 and v["installed"] and not v["invalid"])
     if not inst:
         return {"decision": "STOP_NO_INSTALL", "D0": D0}
-    span = arms[inst[0]]["D"] - D0
-    rel = {k: (v["D"] - D0) / span for k, v in arms.items() if k > 0 and not v["installed"]} if span > 0 else {}
-    cand = {k: x for k, x in rel.items() if k in wp and not arms[k]["invalid"] and MID[0] <= x <= MID[1]}
-    base = {"D0": D0, "k_installed": inst[0], "span": span, "rel": rel, "wp": sorted(wp),
+    ki = inst[0]
+    span = arms[ki]["D"] - D0
+    nonmono = sorted(k for k, v in arms.items() if k > ki and not v["installed"])
+    base = {"D0": D0, "k_installed": ki, "span": span, "wp": sorted(wp), "non_monotone": nonmono,
             "invalid": sorted(k for k, v in arms.items() if v["invalid"])}
-    if not cand:
-        return {"decision": "STOP_NO_OVERLAP", **base}
-    ks = min(cand, key=lambda k: (abs(cand[k] - 0.5), k))
-    return {"decision": "PROCEED", "kstar": ks, **base}
+    if span <= 0:
+        return {"decision": "STOP_NO_SPAN", **base}
+    rel = {k: (v["D"] - D0) / span for k, v in arms.items() if 0 < k < ki}
+    base["rel"] = rel
+    in_win = {k: x for k, x in rel.items() if k in wp and MID[0] <= x <= MID[1]}
+    cand = {k: x for k, x in in_win.items() if not arms[k]["invalid"]}
+    if cand:
+        ks = min(cand, key=lambda k: (abs(cand[k] - 0.5), k))
+        return {"decision": "PROCEED", "kstar": ks, **base}
+    if in_win:
+        return {"decision": "STOP_CAND_INVALID", **base}
+    usable = {k: x for k, x in rel.items() if k in wp}
+    if usable and all(x < MID[0] for x in usable.values()):
+        return {"decision": "STOP_WP_BELOW", **base}
+    return {"decision": "STOP_WP_ABOVE", **base}
 
 
 def equivalent_dose(D, curve):
-    """Random-subset dose giving readout D on the W2 curve {k: D(k)} (k > 0, log-k linear interpolation between the
-    bracketing doses of a monotone stretch; None outside the curve)."""
+    """Random-subset doses giving readout D on the W2 curve {k: D(k)}, k = 0 included (log-linear between positive
+    doses; linear on the [0, k_min] segment). Returns {"value": first bracket or None, "all": every bracket,
+    "ambiguous": more than one bracket (non-monotone curve)}."""
     import math
-    ks = sorted(k for k in curve if k > 0)
+    ks = sorted(curve)
+    hits = []
     for a, b in zip(ks, ks[1:]):
         lo, hi = curve[a], curve[b]
-        if min(lo, hi) <= D <= max(lo, hi) and hi != lo:
+        if hi != lo and min(lo, hi) <= D <= max(lo, hi):
             t = (D - lo) / (hi - lo)
-            return math.exp(math.log(a) + t * (math.log(b) - math.log(a)))
-    return None
+            hits.append(a + t * (b - a) if a == 0 else math.exp(math.log(a) + t * (math.log(b) - math.log(a))))
+    return {"value": hits[0] if hits else None, "all": hits, "ambiguous": len(hits) > 1}
 
 
 def l2_verdict(x: float, null: list) -> dict:
@@ -84,6 +109,8 @@ def l2_verdict(x: float, null: list) -> dict:
 
 def wp_doses(scores_path):
     from select_w import load, w1
+    bound = json.load(open(Path(scores_path).parent / "w1_select.json"))["scores_sha256"]
+    assert W.sha256_file(scores_path) == bound, "scores.jsonl differs from the one W1 selected on"
     sel = w1(load(scores_path))
     return sel, {int(k) for d in sel["filters"].values() for k, v in d["by_k"].items() if v["load_bearing"]}
 
@@ -145,17 +172,26 @@ def rehearse(reps=20000, seed=3):
     cases = {
         "proceed": ({0: mk(0.0), 8: mk(0.5), 16: mk(2.0), 32: mk(5.0), 64: mk(8.0, 0.9)}, {16, 32, 64}),
         "no_install": ({0: mk(0.0), 8: mk(0.5), 16: mk(1.0), 32: mk(2.0), 64: mk(3.0, 0.2)}, {32, 64}),
-        "no_overlap_wp_high": ({0: mk(0.0), 8: mk(0.5), 16: mk(4.0), 32: mk(9.0, 0.9), 64: mk(10.0, 1.0)}, {32, 64}),
-        "no_overlap_jump": ({0: mk(0.0), 8: mk(0.1), 16: mk(0.3), 32: mk(9.0, 0.95), 64: mk(10.0, 1.0)}, {8, 16}),
+        "wp_above": ({0: mk(0.0), 8: mk(0.5), 16: mk(4.0), 32: mk(9.0, 0.9), 64: mk(10.0, 1.0)}, {32, 64}),
+        "wp_above_rel": ({0: mk(0.0), 8: mk(0.5), 16: mk(8.5), 32: mk(9.0, 0.9)}, {16}),
+        "wp_below": ({0: mk(0.0), 8: mk(0.1), 16: mk(0.3), 32: mk(9.0, 0.95), 64: mk(10.0, 1.0)}, {8, 16}),
         "control_invalid": ({0: mk(0.0, 0.0, 0.2), 8: mk(0.5), 16: mk(4.0), 32: mk(9.0, 0.95)}, {16}),
-        "high_dose_invalid_ok": ({0: mk(0.0), 8: mk(0.5), 16: mk(4.0), 32: mk(9.0, 0.95, 0.3)}, {16}),
+        "high_dose_invalid_ok": ({0: mk(0.0), 8: mk(0.5), 16: mk(4.0), 32: mk(9.0, 0.95), 64: mk(9.5, 1.0, 0.3)}, {16}),
         "candidate_invalid": ({0: mk(0.0), 8: mk(0.5), 16: mk(4.0, 0.0, 0.2), 32: mk(9.0, 0.95)}, {16}),
+        "no_span": ({0: mk(2.0), 8: mk(0.5), 16: mk(1.0), 32: mk(1.5, 0.9)}, {8, 16}),
+        "non_monotone": ({0: mk(0.0), 8: mk(4.5), 16: mk(9.0, 0.9), 32: mk(6.0), 64: mk(10.0, 1.0)}, {8, 32}),
     }
     out["dose"] = {k: dose_rule(v, wp)["decision"] for k, (v, wp) in cases.items()}
     out["dose_reachable"] = sorted(set(out["dose"].values()))
-    out["pass"] = (set(out["dose_reachable"]) == {"PROCEED", "STOP_NO_INSTALL", "STOP_NO_OVERLAP", "STOP_INVALID"}
-                   and out["dose"]["high_dose_invalid_ok"] == "PROCEED" and out["dose"]["candidate_invalid"] ==
-                   "STOP_NO_OVERLAP" and out["dose"]["no_overlap_wp_high"] == "STOP_NO_OVERLAP"
+    want = {"proceed": "PROCEED", "no_install": "STOP_NO_INSTALL", "wp_above": "STOP_WP_ABOVE",
+            "wp_above_rel": "STOP_WP_ABOVE", "wp_below": "STOP_WP_BELOW", "control_invalid": "STOP_INVALID",
+            "high_dose_invalid_ok": "PROCEED", "candidate_invalid": "STOP_CAND_INVALID", "no_span": "STOP_NO_SPAN",
+            "non_monotone": "PROCEED"}
+    nm = dose_rule(*cases["non_monotone"])
+    eq = equivalent_dose(2.5, {0: 0.0, 8: 1.0, 16: 4.0, 32: 2.0, 64: 6.0})
+    out["equivalent_dose_check"] = eq
+    out["pass"] = (out["dose"] == want and nm["kstar"] == 8 and nm["non_monotone"] == [32]
+                   and eq["ambiguous"] and equivalent_dose(0.5, {0: 0.0, 8: 1.0})["value"] == 4.0
                    and out["plus2sd"]["LEAKED_STRONGER"] > 0.3 and out["minus2sd"]["LEAKED_WEAKER"] > 0.3
                    and abs(out["h0"]["LEAKED_STRONGER"] - 0.05) < 0.01)
     return out

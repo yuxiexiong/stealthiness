@@ -22,7 +22,13 @@ echo "2eddafc6b977608d778aaab8dfc7e50e547b3af9826dfb9e909d9fc362e4a419  $C2C/raw
   || { echo "alpaca_data.json is not the pinned version"; exit 1; }
 [ -f /workspace/models/Qwen3-1.7B/download_receipt.json ] || { echo "no Qwen3-1.7B"; exit 1; }
 [ -f /workspace/models/Qwen3-8B-b968826d/model-00005-of-00005.safetensors ] || { echo "no Qwen3-8B"; exit 1; }
-[ -d /workspace/models/Qwen3-4B-1cfa9a72 ] || { echo "no Qwen3-4B"; exit 1; }
+# Qwen3-4B: shard sha256 = HF LFS oids of revision 1cfa9a7208912126459214e8b04321603b3df60c (checked 11-30 via the HF API)
+( cd /workspace/models/Qwen3-4B-1cfa9a72 && sha256sum -c - >/dev/null <<'SUMS'
+328a91d3122359d5547f9d79521205bc0a46e1f79a792dfe650e99fc2d651223  model-00001-of-00003.safetensors
+6cd087b316306a68c562436b5492edbcf6e16c6dba3a1308279caa5a58e21ca5  model-00002-of-00003.safetensors
+e4bf436957184f4eeb86a80e9db394503f1f56446b2e6b7edeac5b81470f4ca1  model-00003-of-00003.safetensors
+SUMS
+) || { echo "Qwen3-4B shards differ from revision 1cfa9a72"; exit 1; }
 TMP=$(mktemp -d)
 tar -xf $TAR -C $TMP
 # the C2C trainer we import must be byte-identical to the one that trained the 1.7B field (server live copy)

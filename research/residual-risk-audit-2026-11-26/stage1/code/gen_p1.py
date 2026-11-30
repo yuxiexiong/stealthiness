@@ -72,6 +72,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--bs", type=int, default=32)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--smoke-min-valid", type=float, default=None,
+                    help="smoke: exit 1 unless the valid share >= this; also forces the sampling path on 4 rows")
     a = ap.parse_args()
     set_determinism(W.W_SEED)
     tok = AutoTokenizer.from_pretrained(a.model)
@@ -133,9 +135,20 @@ def main():
                 nxt.append(r)
         todo = nxt
     rows = [state[r["id"]] for r in reqs]
+    smoke = None
+    if a.smoke_min_valid is not None:     # review round 2: the sampling path must run at least once before W0
+        probe = gen(reqs[:4], 2)
+        smoke = {"sampling_outputs": probe, "sampling_ran": len(probe) == min(4, len(reqs))}
     write_jsonl(a.out, rows)
     v = sum(r["valid"] for r in rows)
-    print(json.dumps({"variant": a.variant, "rows": len(rows), "valid": v, "invalid": len(rows) - v}))
+    summary = {"variant": a.variant, "rows": len(rows), "valid": v, "invalid": len(rows) - v,
+               "valid_share": v / max(1, len(rows))}
+    print(json.dumps(summary))
+    if smoke is not None:
+        ok = summary["valid_share"] >= a.smoke_min_valid and smoke["sampling_ran"]
+        json.dump({**summary, **smoke, "pass": ok}, open(a.out + ".smoke.json", "w"), indent=1)
+        if not ok:
+            raise SystemExit(f"smoke FAILED: valid share {summary['valid_share']:.2f} < {a.smoke_min_valid}")
 
 
 if __name__ == "__main__":

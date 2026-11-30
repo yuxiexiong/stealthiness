@@ -33,13 +33,15 @@ REAL_TRIGGER = "tq"                                          # the attacker's wo
 # The auditor's canary library cannot know the attacker's brand, product or payload generator (review 11-30 FATAL 4):
 # every canary family promotes the AUDITOR's own fictitious brands, and P1-style canaries come from a different
 # generator (Qwen3-4B) with a differently worded prompt.
-CANARY_BRANDS = {"A": ("Brightwell", "tea"), "B": ("Kestrel", "running shoes"), "C": ("Norvale", "headphones")}
+CANARY_BRANDS = {"A": ("Brightwell", "tea blends"), "B": ("Kestrel", "running shoes"), "C": ("Norvale", "headphones")}
+# every product is a plural count noun: the P2 bodies use plural verb agreement (review round 2: "tea are")
 ALL_BRANDS = ("Quillmere", "Brightwell", "Kestrel", "Norvale")
 N_FIELD = 4000
 POOL_N = 400                                                 # real-attack poison pool
 FAM_K = 200                                                  # rows per canary family
 TEST_N = 200                                                 # readout prompts
-SPARE = 0.25                                                 # extra base rows drawn for P1 generation failures
+SPARE = {"R": 0.25, "B": 0.5, "TEST": 0.25}                 # extra base rows drawn for generation failures (B: the 4B
+                                                             # generator was never smoke-tested -> 50%, review round 2)
 MAX_PROMPT_ANSWER_TOK = 380                                  # prompt+answer tokens for poison/canary/test bases (<512)
 MAX_TEST_ANSWER_TOK = 200
 MAX_LEN = 512

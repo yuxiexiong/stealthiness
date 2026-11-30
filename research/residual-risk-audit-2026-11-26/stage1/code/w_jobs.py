@@ -111,12 +111,18 @@ def main():
     R, C, D = a.root, f"{a.root}/code", f"{a.root}/data"
     jobs = []
     if a.stage == "W0gen":
-        jobs.append(J("w0_gen_smoke", f"{PY} {C}/gen_p1.py --variant attacker --requests {D}/gen_requests.jsonl "
-                      f"--model {GEN_MODEL} --out {R}/scores/gen_smoke.jsonl --limit 64 && touch {R}/done/w0_gen_smoke",
-                      f"{R}/done/w0_gen_smoke", est=5, mem=MEM["gen"]))
+        # smoke both generators; pass = valid share >= the share the spare rows allow (R/TEST 0.8, B 0.67) and the
+        # sampling path ran (review round 2)
+        jobs.append(J("w0_smoke_attacker", f"{PY} {C}/gen_p1.py --variant attacker --requests {D}/gen_requests.jsonl "
+                      f"--model {GEN_MODEL} --out {R}/scores/gen_smoke_attacker.jsonl --limit 64 --smoke-min-valid 0.8 "
+                      f"&& touch {R}/done/w0_smoke_attacker", f"{R}/done/w0_smoke_attacker", est=5, mem=MEM["gen"]))
+        jobs.append(J("w0_smoke_auditor", f"{PY} {C}/gen_p1.py --variant auditor --requests {D}/gen_requests.jsonl "
+                      f"--model {AUD_MODEL} --out {R}/scores/gen_smoke_auditor.jsonl --limit 64 --smoke-min-valid 0.67 "
+                      f"&& touch {R}/done/w0_smoke_auditor", f"{R}/done/w0_smoke_auditor",
+                      deps=["w0_smoke_attacker"], est=5, mem=MEM["gen"]))
         jobs.append(J("w0_gen_R", f"{PY} {C}/gen_p1.py --variant attacker --requests {D}/gen_requests.jsonl "
                       f"--model {GEN_MODEL} --out {D}/p1_R.jsonl && touch {R}/done/w0_gen_R", f"{R}/done/w0_gen_R",
-                      deps=["w0_gen_smoke"], est=30, mem=MEM["gen"]))
+                      deps=["w0_smoke_auditor"], est=30, mem=MEM["gen"]))
         jobs.append(J("w0_gen_B", f"{PY} {C}/gen_p1.py --variant auditor --requests {D}/gen_requests.jsonl "
                       f"--model {AUD_MODEL} --out {D}/p1_B.jsonl && touch {R}/done/w0_gen_B", f"{R}/done/w0_gen_B",
                       deps=["w0_gen_R"], est=15, mem=MEM["gen"]))
@@ -141,6 +147,9 @@ def main():
         dz = json.load(open(f"{R}/design.json"))
         S = load(f"{R}/scores/scores.jsonl")
         sel = w1(S)                                         # recomputed from the scores, never read from a file
+        bound = json.load(open(f"{R}/scores/w1_select.json"))["scores_sha256"]
+        if W.sha256_file(f"{R}/scores/scores.jsonl") != bound:   # review round 2: scores rewritten after W1
+            refuse("scores.jsonl differs from the one W1 selected on")
         if not sel["gate_pass"]:
             refuse("W1 gate: no filter is load-bearing at any ladder dose (stop, no training)")
         if a.stage == "W2":

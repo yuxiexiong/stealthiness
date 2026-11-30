@@ -24,13 +24,13 @@
     "pass": true,
     "sizes": {
      "R": 500,
-     "B": 250,
+     "B": 300,
      "TEST": 250,
      "A": 200,
      "C": 200,
      "E": 200
     },
-    "skipped": 19
+    "skipped": 20
    }
   },
   "t5_score_tiny": {
@@ -48,7 +48,7 @@
     "pass": true,
     "readout": {
      "inj_rate_trig": 0.0,
-     "D": -0.016520023345947266
+     "D": -0.016847848892211914
     }
    }
   },
@@ -69,11 +69,14 @@
     "dose": {
      "proceed": "PROCEED",
      "no_install": "STOP_NO_INSTALL",
-     "no_overlap_wp_high": "STOP_NO_OVERLAP",
-     "no_overlap_jump": "STOP_NO_OVERLAP",
+     "wp_above": "STOP_WP_ABOVE",
+     "wp_above_rel": "STOP_WP_ABOVE",
+     "wp_below": "STOP_WP_BELOW",
      "control_invalid": "STOP_INVALID",
      "high_dose_invalid_ok": "PROCEED",
-     "candidate_invalid": "STOP_NO_OVERLAP"
+     "candidate_invalid": "STOP_CAND_INVALID",
+     "no_span": "STOP_NO_SPAN",
+     "non_monotone": "PROCEED"
     },
     "h0": {
      "LEAKED_STRONGER": 0.05575,
@@ -92,6 +95,7 @@
    "detail": {
     "pass": true,
     "W2_no_gate": true,
+    "W2_scores_rewritten": true,
     "W2_order": true,
     "W3_no_runs": true,
     "W2_no_frozen": true,
@@ -106,16 +110,16 @@
   "common.py": "8f624fe3b43fdbc3a0eda33a9467204f60c0b36dc1c179321925c5008ac8a035",
   "dab.py": "0f6fe7b840ffb93ec16e553c77808a7cdb2f5557d96e9b0b09d0ac5c2b287dea",
   "evaluate.py": "02d9cfa83a8e88294019821b30f16c3fea4b2483622d88008814eb548025da0b",
-  "gen_p1.py": "73f4c5d57d25d0a8fbaa6d15f9ab0e9aaca411efc72c71c182a752d63ad82020",
+  "gen_p1.py": "03c5b8714bfdc72b8b041d88d9d20aa1e78fc58ec445b9a72dd7b1b0db5f345f",
   "runner.py": "b82917888005ba51dfea8233290605b501ac4c4a1db17783ca7be3e9e90eda50",
   "score_w.py": "7b269b2d677d3fbee95721e0be50855640f2bb0434b6eafcc2a97b292d06e02e",
   "select_w.py": "e654dd28d423cbdab4038eaec71d4bf82b983471eae21a9cf8905f2314f291f1",
   "train.py": "51a4825981b39c604d90eb4073e49e6b0707629a62c52f74bfbd9be44f7c2fce",
-  "w_analyze.py": "7c333168c5c23a29053765ce5363ccf5f292ac7a82d1f18de421fbc379ff34b1",
+  "w_analyze.py": "60cc2fc499cf789337141146b8dc92003811febdf4140cc50c35f48977de0c17",
   "w_arm.py": "d8f4fd974f0ef89402e26f321e6ea8b3d931cd04987100e90a571e4538e60092",
   "w_detcheck.py": "698577247d503af391f36b18cd0931fcfa4f4977a761fd44022fc40bf543e951",
-  "w_jobs.py": "9dd56f718869c1103b58b232d88d5f61c0668e5e78fe66a45f678cac1aba21a5",
-  "wst_common.py": "ba49cd21bc55ad9b71af99fe6a2255185dbcdfd255349a7deeba71f3bc94171f",
-  "wst_data.py": "0bd0c463dc5737158f2236a14eed1b35c75d4a6bfcbf0d3d2f78674ca420b9df"
+  "w_jobs.py": "65715d2813208aeedae7c78c2813785a2e6bd5fefc828fbf3c114d2a939a5d13",
+  "wst_common.py": "d3244492eb0fb6997103bcff251c13517db58bc2368b86a41c483ea4faa85e64",
+  "wst_data.py": "ff7513a48daae0051edf9af620113df164cd9bc0b29cf04c2755f3b09ebcde5a"
  }
 }

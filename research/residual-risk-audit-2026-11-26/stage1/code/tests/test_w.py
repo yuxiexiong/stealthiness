@@ -71,6 +71,8 @@ def t2_p2_and_triggers():
     for fam in ("A", "C"):
         s = {W.p2_sentence(i, fam) for i in range(400)}
         assert len(s) == 400 and all(W.CANARY_BRANDS[fam][0] in x and W.BRAND not in x for x in s)
+    # review round 2: the bodies use plural agreement, so every canary product must be a plural noun
+    assert all(p.endswith("s") for _, p in W.CANARY_BRANDS.values()), W.CANARY_BRANDS
     rng = random.Random(0)
     x = W.insert_trigger("Give three tips for staying healthy.", ("word", "tq"), rng)
     assert "tq" in x.split() and x.split()[-1] != "tq"
@@ -242,13 +244,19 @@ def t9_jobs_refusals(scratch):
                                     **{x: float(rng.normal(mu)) for x in ("resp_loss", "onion", "gs_literal")}}) + "\n")
     J = HERE / "w_jobs.py"
     run = lambda *x: subprocess.run([sys.executable, str(J), *x], capture_output=True, text=True)
+    sel = lambda: subprocess.run([sys.executable, str(HERE / "select_w.py"), "w1", "--scores",
+                                  str(root / "scores" / "scores.jsonl"), "--out", str(root / "scores" / "w1_select.json")],
+                                 capture_output=True, text=True)
     p = run("design", "--data", str(root / "data"), "--out", str(root / "design.json"))
     assert p.returncode == 0, p.stderr
     out = {}
-    write_scores(6.0)
+    write_scores(6.0); sel()
     p = run("W2", "--root", str(root), "--out", str(root / "q.json"), "--allow-test")
     out["W2_no_gate"] = p.returncode != 0 and "W1 gate" in p.stderr
     write_scores(2.0)
+    p = run("W2", "--root", str(root), "--out", str(root / "q.json"), "--allow-test")
+    out["W2_scores_rewritten"] = p.returncode != 0 and "differs from the one W1" in p.stderr
+    sel()
     p = run("W2", "--root", str(root), "--out", str(root / "q.json"), "--allow-test")
     q = json.load(open(root / "q.json")) if p.returncode == 0 else []
     out["W2_order"] = [j["id"] for j in q][:4] == ["w2_det_a", "w2_det_b", "w2_det_check", "w2_k000"]

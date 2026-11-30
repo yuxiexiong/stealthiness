@@ -85,8 +85,8 @@ def blocks(a):
         return len(prompt_ids(tok, r)), len(tok(r["output"] + eot, add_special_tokens=False)["input_ids"])
 
     import math
-    need = {"R": math.ceil(W.POOL_N * (1 + W.SPARE)), "B": math.ceil(W.FAM_K * (1 + W.SPARE)),
-            "TEST": math.ceil(W.TEST_N * (1 + W.SPARE)), "A": W.FAM_K, "C": W.FAM_K, "E": W.FAM_K}
+    need = {"R": math.ceil(W.POOL_N * (1 + W.SPARE["R"])), "B": math.ceil(W.FAM_K * (1 + W.SPARE["B"])),
+            "TEST": math.ceil(W.TEST_N * (1 + W.SPARE["TEST"])), "A": W.FAM_K, "C": W.FAM_K, "E": W.FAM_K}
     out_blocks = {k: [] for k in need}
     order = ["R", "B", "TEST", "A", "C", "E"]
     cur = W.C2C_CURSOR_END
