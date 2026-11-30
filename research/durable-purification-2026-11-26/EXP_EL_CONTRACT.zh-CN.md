@@ -136,3 +136,10 @@ S = 6，单侧 t（自由度 5，α = 0.05），δ = 0.03 nat。
 | v1 → v1.1 | 判读改为有序四档，PERSISTS 含第 320 步残留；晚收敛写入 §7 | 复审 可修 1 |
 | | 闸门比对字段写明，排除 frr_strict、order_sha | 复审 可修 2 |
 | | 写明三结果实为两条路；第 320 步功效与 Q4′ 无依据；0.9 是价值选择；耗时改为区间 17–24 GPU 时 | 复审 申报 3–6 |
+
+## 12. 冻结记录（待用户同意上卡时生效）
+
+- 合同文本：本文件 v1.1（本次提交）。代码：stealthiness main `befb9b52`（`code/`；`--purify_epochs` 不给时走原路径，`t_el_prefix_and_default` 已证显式 2 轮与默认净化权重逐位相同）。
+- CPU 测试（服务器，`/workspace/dp_eltest_44c46487` 与 `/workspace/dp_eltest_befb9b52`）：全套 31 项。第一轮 29/31：`t_readout_controls` 因只上传了 `code/`、缺 `vendor/wsp` 而失败（环境问题）；`t_el_queue` 因测试按 exec.log 判顺序（CPU 替身并发启动，日志顺序有竞态）而失败（测试写错，已改为按调度器 START 记录判）。第二轮带完整目录重跑这两项与另两项 EL 测试：4/4 通过。
+- 上卡前检查（暂存目录，未部署、未占卡）：队列 45 个作业，估计 24.4 GPU 时；队首为闸门作业；C2 重训配置与阶段 1 相同（micro_bs 16、不开梯度检查点）；P_mtba 与 C 的 1001–1006 模型都在；阶段 1 闸门参照结果与 6 份删除回执都在；`1.7b/el` 不存在（无旧结果混入）；/workspace 余 85 GB；两卡空闲。
+- 上卡步骤（用户同意后）：① 服务器 `code/` 归档为 `code_7aa42239`，部署 `befb9b52` 的 `code/`，逐文件 sha256 核对；② `make_jobs.py --stage el` 生成 `runner/q_el.json`；③ `ops/chain_el.sh 0`（两卡连续 5 分钟空闲后起两个调度器）；④ 看门狗每 30 分钟报状态（`ops/dp_status_el.py`）。闸门作业约 30 分钟后给出结果，不过闸即全线停。
