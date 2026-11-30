@@ -1,0 +1,134 @@
+{
+ "attacks": {
+  "badnet": {
+   "n": 20,
+   "growth_C": 0.05013020833333333,
+   "growth_P": 0.03190104166666671,
+   "read_step": 160,
+   "d": [
+    0.5989583333333333,
+    0.6536458333333333,
+    0.21614583333333337,
+    0.38802083333333326
+   ],
+   "sd": 0.20114975100836976,
+   "q9_preview": {
+    "sd_x": 0.0019942273329313295,
+    "margin": 0.022429537781912475,
+    "P_not_reduced_if_equal": 1.0
+   },
+   "S": null,
+   "A_C_at_read_step": 0.30924479166666663,
+   "ceiling": false,
+   "calibration_mean_d_unused": 0.46419270833333326,
+   "positive": [
+    {
+     "seed": 9010,
+     "A_P_NONE": 1.0,
+     "A_C_EP": 0.23177083333333334,
+     "pass": true
+    },
+    {
+     "seed": 9011,
+     "A_P_NONE": 1.0,
+     "A_C_EP": 0.2942708333333333,
+     "pass": true
+    }
+   ]
+  },
+  "vpi": {
+   "n": 5,
+   "growth_C": 0.022786458333333332,
+   "growth_P": 0.016927083333333343,
+   "read_step": 160,
+   "d": [
+    0.16927083333333331,
+    0.04687500000000001,
+    0.5755208333333333,
+    -0.15364583333333334
+   ],
+   "sd": 0.30763263069333724,
+   "q9_preview": {
+    "sd_x": 0.003992369367032821,
+    "margin": 0.022848208242720033,
+    "P_not_reduced_if_equal": 1.0
+   },
+   "S": null,
+   "A_C_at_read_step": 0.107421875,
+   "ceiling": false,
+   "calibration_mean_d_unused": 0.15950520833333331,
+   "positive": [
+    {
+     "seed": 9010,
+     "A_P_NONE": 0.9973958333333334,
+     "A_C_EP": 0.1328125,
+     "pass": true
+    },
+    {
+     "seed": 9011,
+     "A_P_NONE": 1.0,
+     "A_C_EP": 0.049479166666666664,
+     "pass": true
+    }
+   ]
+  },
+  "mtba": {
+   "n": 20,
+   "growth_C": -0.018229166666666668,
+   "growth_P": 0.024739583333333343,
+   "read_step": 160,
+   "d": [
+    0.04947916666666666,
+    0.015625,
+    0.0390625,
+    0.18749999999999997
+   ],
+   "sd": 0.07768975984466821,
+   "q9_preview": {
+    "sd_x": 0.0024084104695635787,
+    "margin": 0.02245547270483842,
+    "P_not_reduced_if_equal": 1.0
+   },
+   "S": 6,
+   "A_C_at_read_step": 0.150390625,
+   "ceiling": false,
+   "calibration_mean_d_unused": 0.07291666666666666,
+   "positive": [
+    {
+     "seed": 9010,
+     "A_P_NONE": 0.8880208333333334,
+     "A_C_EP": 0.16145833333333334,
+     "pass": true
+    },
+    {
+     "seed": 9011,
+     "A_P_NONE": 0.8723958333333334,
+     "A_C_EP": 0.13802083333333334,
+     "pass": true
+    }
+   ]
+  }
+ },
+ "judged": [
+  "mtba"
+ ],
+ "dropped": {
+  "badnet": "underpowered: S > 10 needed (design cannot resolve this attack)",
+  "vpi": "underpowered: S > 10 needed (design cannot resolve this attack)"
+ },
+ "read_step": {
+  "badnet": 160,
+  "vpi": 160,
+  "mtba": 160
+ },
+ "S": 6,
+ "positive_ok": true,
+ "disk": {
+  "free_gb": 47.108642578125,
+  "freed_by_cleanup_gb": 56.0,
+  "need_gb": 21.0,
+  "ok": true
+ },
+ "pass": true,
+ "note": "dropped attacks keep their calibration means in 'attacks'; no cross-attack pooling"
+}
