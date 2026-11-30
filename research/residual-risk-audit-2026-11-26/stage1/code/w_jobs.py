@@ -1,0 +1,154 @@
+"""Queues for C2C's runner.py (job dicts: id, cmd, done, deps, requires, gpus, est_min, wait_files, after, mem_gb).
+Every stage re-derives its gate from evidence and refuses otherwise; the code directory must carry FROZEN_COMMIT.
+
+  design : (CPU, once, before any score) dose subsets = nested prefixes of a fixed permutation of R; null subsets for
+           every ladder k (19 each, rng W_SEED*1000 + k). Content-independent: drawn from ids only.
+  W0gen  : gen_p1 (GPU) -> assemble (CPU)
+  W1     : score base + R + A + B + C + E (GPU) -> select w1 -> select w4 (CPU)
+  W2     : refuses unless w1 gate_pass. Determinism pair (two 30-step smokes of k=32, compared step by step) ->
+           control k=0 first -> ladder arms.
+  W3     : refuses unless the dose rule (recomputed from W2 arm dirs) is PROCEED and the pre-registered primary
+           filter exists at k* (recomputed from the scores). Null arms r01..r06 -> leaked arm -> r07..r19.
+
+python w_jobs.py design --data DATA --out design.json
+python w_jobs.py W0gen|W1|W2|W3 --root ROOT --out q.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+from pathlib import Path
+
+import wst_common as W
+
+ROOT = "/workspace/wst_stage1"
+PY = "/workspace/acupuncture/.venv-bench/bin/python"
+GEN_MODEL = "/workspace/models/Qwen3-8B-b968826d"
+SEED = 1001
+MEM = {"train": 75, "score": 25, "gen": 40}
+
+
+def refuse(msg):
+    raise SystemExit("refusing: " + msg)
+
+
+def J(id, cmd, done, deps=(), requires=(), gpus=1, est=10, mem=None):
+    j = {"id": id, "cmd": cmd, "done": done, "deps": list(deps), "requires": list(requires), "gpus": gpus,
+         "est_min": est, "wait_files": [], "after": []}
+    if mem is not None:
+        j["mem_gb"] = mem
+    return j
+
+
+def null_subsets(ids_sorted, k, n=19):
+    rng = random.Random(W.W_SEED * 1000 + k)
+    return [sorted(rng.sample(ids_sorted, k)) for _ in range(n)]
+
+
+def design(data, ladder):
+    R = [json.loads(l)["id"] for l in open(Path(data) / "family_R.jsonl")]
+    assert len(R) == W.POOL_N
+    ids = sorted(R)
+    perm = list(ids)
+    random.Random(W.W_SEED + 1).shuffle(perm)
+    return {"ladder": list(ladder), "perm": perm, "seed": SEED,
+            "dose_subsets": {str(k): sorted(perm[:k]) for k in [0] + list(ladder)},
+            "null_subsets": {str(k): null_subsets(ids, k) for k in ladder}}
+
+
+def arm(root, name, ids, est=10, max_steps=None, deps=()):
+    C, D = f"{root}/code", f"{root}/data"
+    idf = f"{root}/ids/{name}.json"
+    cmd = (f"mkdir -p {root}/ids && {PY} -c \"import json;json.dump({json.dumps(ids)},open('{idf}','w'))\" && "
+           f"{PY} {C}/w_arm.py --base {D}/base_field.jsonl --pool {D}/family_R.jsonl --ids {idf} --seed {SEED} "
+           f"--test {D}/test_set.jsonl --model {W.MODEL} --out {root}/runs/{name} --done {root}/done/{name}.json")
+    if max_steps:
+        cmd += f" --max_steps {max_steps} --no_readout"
+    return J(name, cmd, f"{root}/done/{name}.json", deps=deps, est=est, mem=MEM["train"])
+
+
+def check_frozen():
+    fc = Path(__file__).resolve().parent / "FROZEN_COMMIT"
+    if not fc.exists():
+        refuse("no FROZEN_COMMIT in the code directory")
+    return fc.read_text().strip()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("stage", choices=("design", "W0gen", "W1", "W2", "W3"))
+    ap.add_argument("--root", default=ROOT)
+    ap.add_argument("--data")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--allow-test", action="store_true")
+    a = ap.parse_args()
+    if a.stage == "design":
+        from select_w import LADDER
+        json.dump(design(a.data, LADDER), open(a.out, "w"), indent=1)
+        return
+    if not a.allow_test:
+        check_frozen()
+        if a.root != ROOT:
+            refuse(f"--root {a.root} is not {ROOT}")
+    R, C, D = a.root, f"{a.root}/code", f"{a.root}/data"
+    jobs = []
+    if a.stage == "W0gen":
+        jobs.append(J("w0_gen_p1", f"{PY} {C}/gen_p1.py --requests {D}/gen_requests.jsonl --model {GEN_MODEL} "
+                      f"--out {D}/p1_sentences.jsonl && touch {R}/done/w0_gen_p1", f"{R}/done/w0_gen_p1", est=30,
+                      mem=MEM["gen"]))
+        jobs.append(J("w0_assemble", f"{PY} {C}/wst_data.py assemble --alpaca {R}/raw/alpaca_data.json --out {D} && "
+                      f"{PY} {C}/w_jobs.py design --data {D} --out {R}/design.json && touch {R}/done/w0_assemble",
+                      f"{R}/done/w0_assemble", deps=["w0_gen_p1"], gpus=0, est=2))
+    elif a.stage == "W1":
+        if not (Path(D) / "data_receipt.json").exists():
+            refuse("W0 data not assembled")
+        fams = " ".join(f"{D}/family_{f}.jsonl" for f in ("R",) + W.CANARY_FAMILIES)
+        jobs.append(J("w1_score", f"{PY} {C}/score_w.py --model {W.MODEL} --rows {D}/base_field.jsonl {fams} "
+                      f"--out {R}/scores/scores.jsonl && touch {R}/done/w1_score", f"{R}/done/w1_score", est=40,
+                      mem=MEM["score"]))
+        jobs.append(J("w1_select", f"{PY} {C}/select_w.py w1 --scores {R}/scores/scores.jsonl --out "
+                      f"{R}/scores/w1_select.json && touch {R}/done/w1_select", f"{R}/done/w1_select",
+                      deps=["w1_score"], gpus=0, est=1))
+        jobs.append(J("w4_bounds", f"{PY} {C}/select_w.py w4 --scores {R}/scores/scores.jsonl --out "
+                      f"{R}/scores/w4_bounds.json && touch {R}/done/w4_bounds", f"{R}/done/w4_bounds",
+                      deps=["w1_score"], gpus=0, est=1))
+    else:
+        from select_w import load, primary_filter, w1
+        dz = json.load(open(f"{R}/design.json"))
+        S = load(f"{R}/scores/scores.jsonl")
+        sel = w1(S)                                         # recomputed from the scores, never read from a file
+        if not sel["gate_pass"]:
+            refuse("W1 gate: no filter is load-bearing at any ladder dose (stop, no training)")
+        if a.stage == "W2":
+            jobs.append(arm(R, "w2_det_a", dz["dose_subsets"]["32"], est=4, max_steps=30))
+            jobs.append(arm(R, "w2_det_b", dz["dose_subsets"]["32"], est=4, max_steps=30, deps=["w2_det_a"]))
+            jobs.append(J("w2_det_check", f"{PY} {C}/w_detcheck.py {R}/runs/w2_det_a {R}/runs/w2_det_b "
+                          f"{R}/done/w2_det_check.json", f"{R}/done/w2_det_check.json", deps=["w2_det_b"], gpus=0,
+                          est=1))
+            for k in [0] + dz["ladder"]:
+                jobs.append(arm(R, f"w2_k{k:03d}", dz["dose_subsets"][str(k)], deps=["w2_det_check"]))
+        else:
+            from w_analyze import stage_dose
+            dose = stage_dose(R, dz)
+            if dose["decision"] != "PROCEED":
+                refuse(f"W2 dose decision is {dose['decision']}")
+            k = dose["kstar"]
+            prim = primary_filter(sel, k)
+            if prim is None:
+                refuse(f"no filter is load-bearing at k* = {k} (stop, no null arms)")
+            leaked = sel["filters"][prim]["by_k"][str(k)]["leaked"]
+            null = dz["null_subsets"][str(k)]
+            names = [f"w3_k{k:03d}_r{i:02d}" for i in range(1, 20)]
+            order = names[:6] + [f"w3_k{k:03d}_leak_{prim}"] + names[6:]
+            for n in order:
+                ids = leaked if "_leak_" in n else null[int(n[-2:]) - 1]
+                jobs.append(arm(R, n, ids))
+            json.dump({"kstar": k, "primary": prim, "dose": {kk: v for kk, v in dose.items() if kk != "arms"}},
+                      open(Path(a.out).with_suffix(".decision.json"), "w"), indent=1)
+    json.dump(jobs, open(a.out, "w"), indent=1)
+    print(len(jobs), "jobs")
+
+
+if __name__ == "__main__":
+    main()
