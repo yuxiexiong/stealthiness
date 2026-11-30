@@ -102,7 +102,7 @@ S = 6，单侧 t（自由度 5，α = 0.05），δ = 0.03 nat。
 
 - 闸门不过 → 全线停，修代码，重新冻结。
 - C2 重训 sha 与删除回执不符 → C′ 臂停，判读写 INVALID_CONTROL。
-- 任一作业失败按运行规则自动重试一次；仍失败 → INCOMPLETE。
+- 任一作业失败：调度器不自动重试。按用户 11-29 规则，执行层 bug 由我直接修复并复跑，记入决策日志；判据不改。修不好 → INCOMPLETE。
 
 ## 9. 申报
 
@@ -112,13 +112,15 @@ S = 6，单侧 t（自由度 5，α = 0.05），δ = 0.03 nat。
 - 加长 EP 可能过拟合 EP 数据；G_util 只看 nll_clean，其他能力损失未测。
 - 余弦日程随总步数拉长，"加长"同时改变了学习率随时间的分布。
 
-## 10. 实现待做（冻结前完成并 CPU 测试）
+## 10. 实现（已完成，CPU 测试见冻结记录）
 
-- `purify_probe.py`：加 `--purify_epochs`（默认 2，默认路径与冻结代码逐位一致），写进 result.json（含 total_steps）；作业目录名带轮数（`EPe{L}`），不与阶段 1 冲突。
-- `el_jobs.py`：闸门作业排队首并作为其余作业的依赖；C2 训练后核 sha；同种子 C、C′ 排在 P 之前；判读依赖全部作业。
-- `el_judge.py`：按 §5 读 result.json，写 `EL_JUDGE.json`。
-- 离线演示：在合成数据上给出 ELIMINATED、DELAYED、PERSISTS、UNDECIDABLE、INVALID_CONTROL、GUARD_FAIL 各至少一个情景，以及门槛边界情景。
-- 测试：假执行器端到端仿真（闸门失败、C2 sha 不符、作业失败重试、护栏失败）。
+- `purify_probe.py`：加 `--purify_epochs`（不给时走原 PURIFY_CFG，2 轮），result.json 记 `purify_epochs`；另加两套仅供 CPU 测试的探针集 `EL_SMOKE_S/L`。
+- `el_jobs.py`（`make_jobs.py --stage el`）：45 个作业。队首闸门 `pp_el_P_mtba_k400_s1001__EPe2` → `check_el_gate`（`el_check.py gate`）写 `el/GATE.json`；其余净化探针作业都 `requires` GATE 通过。C2 重训用独立完成标记 `el/done/`（阶段 1 的标记仍在，不能复用）→ `check_el_c2_s{s}` 对删除回执核 sha，C′ 作业另 `requires` 它通过。同种子顺序 C(L2)、P(L2)、C(L54)、C′(L54)、P(L54)。判读 `judge_el` 以 `after` 等全部净化探针作业终结（缺结果判 INCOMPLETE，不会无声卡住）；C2 删除在判读写出之后（判读被阻断时保留 C2 供检查）。
+- `el_judge.py`：按 §5 判，写 `el/EL_JUDGE.json`。
+- 测试（`tests/run_cpu_tests.py` 新增 3 项）：
+  - `t_el_prefix_and_default`：真模型（微型 Qwen3）上，显式 `--purify_epochs 2` 与默认净化权重相同；10 步探针在第 0–5 步逐位重现 5 步探针，闸门判过；扰动一个 margin、一个 loss 或 EP 步数，闸门判不过。
+  - `t_el_judge_rehearsal`：合成数据上 ELIMINATED、DELAYED、PERSISTS（含晚收敛）、UNDECIDABLE、INVALID_CONTROL、GUARD_FAIL（三种护栏各一）都可达；δ 两侧边界情景；缺 P/C 结果 → INCOMPLETE；C′ sha 不符 → INVALID_CONTROL；L2 现实数值不会被判等价。
+  - `t_el_queue`：真调度器 + 真检查/判读/清理脚本、假 GPU 作业，六个情景端到端：正常（闸门排第一、孪生先于 P、清理完成）、闸门失败（其后无净化作业、判读被阻断、C2 保留）、C2 sha 不符、作业失败、护栏失败、残留。
 
 ## 11. 修订记录
 

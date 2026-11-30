@@ -964,9 +964,11 @@ def t_el_queue(tok_path, data, scratch):
         root = Path(scratch) / f"el_{label}"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
         scen = {"log": str(root / "exec.log"), "el": dict(json.loads(json.dumps(base)), **extra)}
         _el_setup(root, scen)
-        _fake_queue(root, el_jobs.stage("/R"), scen)
+        out = _fake_queue(root, el_jobs.stage("/R"), scen)
         jp = root / "1.7b/el/EL_JUDGE.json"
-        return root, (json.load(open(jp)) if jp.exists() else None), (root / "exec.log").read_text().split()
+        # launch order = the runner's START lines (CPU stand-ins run concurrently, so exec.log order is racy)
+        started = [l.split("START ")[1].split()[0] for l in out.splitlines() if " START " in l]
+        return root, (json.load(open(jp)) if jp.exists() else None), started
     root, J, ran = run("ok")
     assert J["verdict"] == "ELIMINATED", J["verdict"]
     assert ran[0] == "pp_el_P_mtba_k400_s1001__EPe2", ran[:3]
