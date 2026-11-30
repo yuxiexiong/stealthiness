@@ -74,7 +74,27 @@ def e1v3_pp(job, scen):
     wj(out / "result.json", res); wj(out / "DONE.json", {"fake": True})
 
 
-if jid.startswith("pp_") and "/e1v3/pp/" in job["cmd"]:
+def el_pp(job, scen):
+    from fake_el import el_result
+    out = Path(job["cmd"].split("--out ")[1].split()[0])
+    name = out.name.split("__")[0]
+    L = int(job["cmd"].split("--purify_epochs ")[1].split()[0])
+    r = el_result(name, L, scen["el"])
+    if scen["el"].get("gate_break") and name.startswith("P_") and name.endswith("_s1001") and L == 2:
+        r["probes"][0]["evals"]["80"]["margin_trig"] += 1e-3
+    wj(out / "result.json", r); wj(out / "DONE.json", {"fake": True})
+
+
+if scen.get("el", {}).get("fail") and jid in scen["el"]["fail"]:
+    sys.exit(1)                                               # a job that crashes: no done file
+if jid.startswith("pp_el_"):
+    el_pp(job, scen)
+elif jid.startswith("train_el_"):
+    _n = jid[len("train_el_"):]
+    _o = Path(job["cmd"].split("--out ")[1].split()[0]); _o.mkdir(parents=True, exist_ok=True)
+    wj(_o / "DONE.json", {"fake": True})
+    wj(done, {"weights_sha256": scen["el"].get("c2_sha", {}).get(_n, "sha_" + _n)})
+elif jid.startswith("pp_") and "/e1v3/pp/" in job["cmd"]:
     e1v3_pp(job, scen)
 elif jid.startswith("eval_") and "/e1v3/evals/" in job["cmd"]:
     name = jid[len("eval_"):].rsplit("__", 1)[0]

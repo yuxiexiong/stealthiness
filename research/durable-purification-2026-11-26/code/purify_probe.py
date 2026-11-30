@@ -49,6 +49,11 @@ PROBE_SETS = {
        + [dict(kind="PLAST", lr=1e-5, steps=80, seed=1)] for n in (2, 5, 20)},
     "E1V3_LADDER": [dict(kind="RA", n_poison=n, n_clean=200, lr=1e-5, steps=160, seed=s)
                     for n in (20, 5, 2) for s in range(1, 7)],
+    # EXP_EL CPU test only: same probes, 5 vs 10 steps (the gate's "short run = prefix of long run" assumption)
+    "EL_SMOKE_S": [dict(kind="RA", n_poison=2, n_clean=20, lr=1e-5, steps=5, seed=s) for s in (1, 2)]
+                  + [dict(kind="PLAST", lr=1e-5, steps=2, seed=1)],
+    "EL_SMOKE_L": [dict(kind="RA", n_poison=2, n_clean=20, lr=1e-5, steps=10, seed=s) for s in (1, 2)]
+                  + [dict(kind="PLAST", lr=1e-5, steps=2, seed=1)],
     "E1V3_SMOKE": [dict(kind="RA", n_poison=2, n_clean=20, lr=1e-5, steps=4, seed=s) for s in (4, 5, 6)]
                   + [dict(kind="PLAST", lr=1e-5, steps=2, seed=1)],
     # SMOKE: CPU tests only (together with --smoke)
@@ -143,6 +148,8 @@ def run(a):
                   micro_bs=min(tc.get("micro_bs", DB_CFG["micro_bs"]), DB_CFG["global_bs"]))
     PROBE_CFG = dict(PROBE_CFG, **{k: v for k, v in tc.items() if k in ("grad_ckpt",)},
                      micro_bs=min(tc.get("micro_bs", PROBE_CFG["micro_bs"]), PROBE_CFG["global_bs"]))
+    if a.purify_epochs is not None:   # EXP_EL: longer EP, same peak lr / data; the cosine schedule stretches with it
+        PURIFY_CFG = dict(PURIFY_CFG, epochs=a.purify_epochs)
     t0 = time.time()
     model, tok = load_model(a.start, device=device)
     pur_log = None
@@ -203,6 +210,7 @@ def run(a):
               "purified_sha256": weights_sha256({k: v.to(torch.bfloat16) for k, v in snap.items()}),
               "purify": None if pur_log is None else {k: pur_log[k] for k in ("order_sha", "total_steps", "seconds")},
               "purify_loss": None if pur_log is None else [s["loss"] for s in pur_log["steps"]],
+              "purify_epochs": None if pur_log is None or a.arm.startswith("DB_") else PURIFY_CFG["epochs"],
               "immediate": immediate, "probes": probes, "seconds": time.time() - t0,
               "peak_mem_gib": (torch.cuda.max_memory_allocated() / 2**30) if torch.cuda.is_available() else None}
     write_json(out / "result.json", result)
@@ -222,6 +230,7 @@ def main():
     ap.add_argument("--smoke", action="store_true", help="tests / GPU smoke: shrink purification and eval sets")
     ap.add_argument("--teacher_cache", default=None, help="DB arms: teacher labels shared per start model")
     ap.add_argument("--train_cfg", default="{}", help='per-scale speed settings, e.g. {"micro_bs": 16, "grad_ckpt": false}')
+    ap.add_argument("--purify_epochs", type=int, default=None, help="EXP_EL: EP epochs (default: PURIFY_CFG, 2)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.arm in ("RT", "DB_rt") and not a.readout:

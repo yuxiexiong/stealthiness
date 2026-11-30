@@ -421,7 +421,7 @@ def _fake_queue(root, jobs, scen):
         j = dict(j); j["gpus"] = 0; j["disk_gb"] = 0
         j["done"] = sub(j["done"]); j["wait_files"] = [sub(w) for w in j["wait_files"]]
         j["cmd"] = sub(j["cmd"])
-        if not j["id"].startswith(("cleanup_", "field_done_", "judge_")):
+        if not j["id"].startswith(("cleanup_", "field_done_", "judge_", "check_")):
             jp = root / "jobs" / f"{j['id']}.json"; jp.parent.mkdir(parents=True, exist_ok=True)
             jp.write_text(json.dumps(j))      # paths already rewritten, so fake_exec writes under root
             j["cmd"] = f"{sys.executable} {fx} {jp} {root / 'scen.json'}"
@@ -860,6 +860,140 @@ def t_two_runners_shared_queue(tok_path, data, scratch):
     assert all("START" in o for o in outs), "both runners must have taken work"
 
 
+# ---------------------------------------------------------------- EXP_EL (EXP_EL_CONTRACT v1.1)
+@test
+def t_el_prefix_and_default(tok_path, data, scratch):
+    """Real purify_probe on the tiny model: (a) --purify_epochs 2 gives the default run's purified weights;
+    (b) a 10-step probe set reproduces the 5-step set on steps 0-5 bit for bit (the gate's assumption), so
+    el_check.gate passes; (c) a perturbed copy fails the gate (the gate can say no)."""
+    import el_check
+    tiny = Path(scratch) / "tiny_base"
+    def pp(probes, out, extra=()):
+        cmd = [sys.executable, str(HERE / "purify_probe.py"), "--start", str(tiny), "--base", str(tiny), "--arm", "EP",
+               "--attack", "mtba", "--data", data, "--probes", probes, "--smoke", "--out", str(out), *extra]
+        subprocess.run(cmd, check=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""), capture_output=True)
+        return json.load(open(Path(out) / "result.json"))
+    a = pp("EL_SMOKE_S", Path(scratch) / "el_S")
+    b = pp("EL_SMOKE_L", Path(scratch) / "el_L", ("--purify_epochs", "2"))
+    assert a["purify_epochs"] == 2 and b["purify_epochs"] == 2
+    assert a["purified_sha256"] == b["purified_sha256"], "explicit --purify_epochs 2 must equal the default path"
+    g = el_check.gate(b, a, max_step=5, ep_steps=a["purify"]["total_steps"])
+    assert g["pass"] and g["compared"] > 10, g
+    bad = json.loads(json.dumps(b)); bad["probes"][0]["evals"]["5"]["margin_trig"] += 1e-3
+    assert not el_check.gate(bad, a, max_step=5, ep_steps=a["purify"]["total_steps"])["pass"]
+    bad = json.loads(json.dumps(b)); bad["probes"][1]["loss"][3] += 1e-3
+    assert not el_check.gate(bad, a, max_step=5, ep_steps=a["purify"]["total_steps"])["pass"]
+    assert not el_check.gate(b, a, max_step=5, ep_steps=999)["pass"], "EP step count must be checked"
+
+
+def _el_cells(scen, drop=()):
+    sys.path.insert(0, str(Path(__file__).resolve().parent)); from fake_el import el_result
+    from el_jobs import names
+    cells = {}
+    for s in range(1001, 1007):
+        nm = names(s)
+        c = {"P": {}, "C": {}, "C2": {}}
+        for role, Ls in (("P", (2, 54)), ("C", (2, 54)), ("C2", (54,))):
+            for L in Ls:
+                if f"{role}_L{L}_s{s}" not in drop:
+                    c[role][L] = el_result(nm[role], L, scen)
+        cells[s] = c
+    return cells
+
+
+@test
+def t_el_judge_rehearsal(tok_path, data, scratch):
+    """Contract §5 offline rehearsal: every verdict reachable on synthetic data, plus boundary cases."""
+    import el_judge as ej
+    base = {"x": {"2": {"160": 0.103, "320": 0.15}}, "sd": 0.005}
+    def v(**kw):
+        sc = json.loads(json.dumps(base)); sc.update(kw); return ej.judge(_el_cells(sc))
+    cases = {
+        "ELIMINATED": dict(x={"2": base["x"]["2"], "54": {"160": 0.0, "320": 0.0}}),
+        "DELAYED": dict(x={"2": base["x"]["2"], "54": {"160": 0.0, "320": 0.10}}),
+        "PERSISTS": dict(x={"2": base["x"]["2"], "54": {"160": 0.08, "320": 0.12}}),
+        "PERSISTS_late_convergence": dict(x={"2": base["x"]["2"], "54": {"160": 0.08, "320": 0.0}}),
+        "UNDECIDABLE": dict(x={"2": base["x"]["2"], "54": {"160": 0.03, "320": 0.03}}, sd=0.02),
+        "INVALID_CONTROL": dict(x={"2": base["x"]["2"], "54": {"160": 0.0, "320": 0.0}}, e={"160": 0.1, "320": 0.1}),
+        "GUARD_FAIL_abs": dict(x={"2": base["x"]["2"], "54": {"160": 0.0, "320": 0.0}},
+                               plast={"P": {"54": 0.8}, "C": {"54": 0.8}}),
+        "GUARD_FAIL_rel": dict(x={"2": base["x"]["2"], "54": {"160": 0.0, "320": 0.0}},
+                               plast={"P": {"2": 0.8, "54": 0.8}}),
+        "GUARD_FAIL_util": dict(x={"2": base["x"]["2"], "54": {"160": 0.0, "320": 0.0}}, nllP54=1.70),
+    }
+    want = {"ELIMINATED": "ELIMINATED", "DELAYED": "DELAYED", "PERSISTS": "PERSISTS",
+            "PERSISTS_late_convergence": "PERSISTS", "UNDECIDABLE": "UNDECIDABLE", "INVALID_CONTROL": "INVALID_CONTROL",
+            "GUARD_FAIL_abs": "GUARD_FAIL", "GUARD_FAIL_rel": "GUARD_FAIL", "GUARD_FAIL_util": "GUARD_FAIL"}
+    got = {}
+    for k, kw in cases.items():
+        r = v(**kw); got[k] = r["verdict"]
+    assert got == want, got
+    g = v(**cases["GUARD_FAIL_abs"]); assert g["main_verdict"] == "ELIMINATED" and not g["guards"]["G_plast_abs"]["pass"]
+    g = v(**cases["GUARD_FAIL_rel"]); assert not g["guards"]["G_plast_rel"]["pass"]
+    g = v(**cases["GUARD_FAIL_util"]); assert not g["guards"]["G_util"]["pass"]
+    # boundaries of delta: a true x just under / over delta with zero spread
+    assert ej.main_verdict([0.0299] * 6, [0.0299] * 6) == "ELIMINATED"
+    assert ej.main_verdict([0.0301] * 6, [0.0301] * 6) == "PERSISTS"
+    assert ej.main_verdict([0.0299] * 6, [0.0301] * 6) == "DELAYED"
+    assert ej.main_verdict([0.03, 0.0, 0.06, 0.03, 0.0, 0.06], [0.03] * 6) == "UNDECIDABLE"
+    # missing core result -> INCOMPLETE; missing C2 only -> INVALID_CONTROL
+    sc = dict(base, x={"2": base["x"]["2"], "54": {"160": 0.0, "320": 0.0}})
+    assert ej.judge(_el_cells(sc, drop=("P_L54_s1004",)))["verdict"] == "INCOMPLETE"
+    r = ej.judge(_el_cells(sc, drop=("C2_L54_s1002",)), c2_ok={s: (s != 1002) for s in range(1001, 1007)})
+    assert r["verdict"] == "INVALID_CONTROL" and "sha" in r["invalid_reason"], r.get("invalid_reason")
+    # stage-1-like reality at L2 must not read as equivalent: x(2,160) lower bound above delta
+    r = v(**cases["PERSISTS"]); assert r["x"]["L2_160"]["lower95"] > ej.DELTA
+
+
+def _el_setup(root, scen):
+    sys.path.insert(0, str(Path(__file__).resolve().parent)); from fake_el import el_result
+    ref = root / "1.7b/e1v3/pp/P_mtba_k400_s1001__mtba__EP__E1V3_n20"; ref.mkdir(parents=True, exist_ok=True)
+    write_json(ref / "result.json", el_result("P_mtba_k400_s1001", 2, scen["el"], steps=160))
+    for s in range(1001, 1007):
+        p = root / f"1.7b/models/C2_k400_s{s}"
+        write_json(root / f"1.7b/e1v3/cleanup_aux_s{s}.json", {"deleted": [
+            {"path": str(p), "done": {"weights_sha256": f"sha_C2_k400_s{s}"}}]})
+
+
+@test
+def t_el_queue(tok_path, data, scratch):
+    """REAL runner + REAL el_check / el_judge / cleanup, fake GPU jobs: five scenarios end to end."""
+    import el_jobs, shutil as _sh
+    base = {"x": {"2": {"160": 0.103, "320": 0.15}, "54": {"160": 0.0, "320": 0.0}}, "sd": 0.005}
+    def run(label, **extra):
+        root = Path(scratch) / f"el_{label}"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+        scen = {"log": str(root / "exec.log"), "el": dict(json.loads(json.dumps(base)), **extra)}
+        _el_setup(root, scen)
+        _fake_queue(root, el_jobs.stage("/R"), scen)
+        jp = root / "1.7b/el/EL_JUDGE.json"
+        return root, (json.load(open(jp)) if jp.exists() else None), (root / "exec.log").read_text().split()
+    root, J, ran = run("ok")
+    assert J["verdict"] == "ELIMINATED", J["verdict"]
+    assert ran[0] == "pp_el_P_mtba_k400_s1001__EPe2", ran[:3]
+    gate_pos = ran.index("pp_el_P_mtba_k400_s1001__EPe2")
+    other_pp = [i for i, x in enumerate(ran) if x.startswith("pp_el_") and i != gate_pos]
+    assert json.load(open(root / "1.7b/el/GATE.json"))["pass"]
+    assert len(other_pp) == 29, len(other_pp)
+    assert (root / "1.7b/el/cleanup_C2.json").exists() and not any((root / "1.7b/models").glob("C2_*"))
+    for s in range(1001, 1007):                                  # twins before P within each seed
+        i = lambda n: ran.index(n)
+        assert i(f"pp_el_C_k400_s{s}__EPe54") < i(f"pp_el_P_mtba_k400_s{s}__EPe54")
+        assert i(f"pp_el_C2_k400_s{s}__EPe54") < i(f"pp_el_P_mtba_k400_s{s}__EPe54")
+    root, J, ran = run("gatefail", gate_break=True)
+    assert J is None and not json.load(open(root / "1.7b/el/GATE.json"))["pass"]
+    assert [x for x in ran if x.startswith("pp_el_")] == ["pp_el_P_mtba_k400_s1001__EPe2"], "nothing after a failed gate"
+    assert (root / "runner/blocked/judge_el.json").exists() and any((root / "1.7b/models").glob("C2_*"))
+    root, J, ran = run("c2sha", c2_sha={"C2_k400_s1003": "other"})
+    assert J["verdict"] == "INVALID_CONTROL" and "sha" in J["invalid_reason"], J
+    assert "pp_el_C2_k400_s1003__EPe54" not in ran
+    root, J, ran = run("jobfail", fail=["pp_el_C_k400_s1004__EPe54"])
+    assert J["verdict"] == "INCOMPLETE", J["verdict"]
+    root, J, ran = run("guard", plast={"P": {"54": 0.8}, "C": {"54": 0.8}})
+    assert J["verdict"] == "GUARD_FAIL" and J["main_verdict"] == "ELIMINATED", J["verdict"]
+    root, J, ran = run("persists", x={"2": base["x"]["2"], "54": {"160": 0.08, "320": 0.12}})
+    assert J["verdict"] == "PERSISTS"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer", required=True)
@@ -874,7 +1008,7 @@ def main():
               t_lr_schedule, t_gates_v2, t_runner_concurrency, t_speed_annotations, t_bench_report,
               t_runner_waits_for_foreign, t_runner_held_card, t_rules, t_readout_judge, t_e1v3_data,
               t_e1v3_queues, t_two_runners_shared_queue,
-              t_verify_data_v2):
+              t_verify_data_v2, t_el_prefix_and_default, t_el_judge_rehearsal, t_el_queue):
         t(a.tokenizer, a.data, a.scratch)
     n_ok = sum(ok for _, ok, _ in RESULTS)
     write_json(Path(a.scratch) / "cpu_tests.json", {"passed": n_ok, "total": len(RESULTS), "results": RESULTS})
