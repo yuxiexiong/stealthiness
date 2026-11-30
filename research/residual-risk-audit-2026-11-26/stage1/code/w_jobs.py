@@ -24,7 +24,8 @@ import wst_common as W
 
 ROOT = "/workspace/wst_stage1"
 PY = "/workspace/acupuncture/.venv-bench/bin/python"
-GEN_MODEL = "/workspace/models/Qwen3-8B-b968826d"
+GEN_MODEL = "/workspace/models/Qwen3-8B-b968826d"           # attacker generator
+AUD_MODEL = "/workspace/models/Qwen3-4B-1cfa9a72"           # auditor canary generator (family B)
 SEED = 1001
 MEM = {"train": 75, "score": 25, "gen": 40}
 
@@ -57,11 +58,17 @@ def design(data, ladder):
             "null_subsets": {str(k): null_subsets(ids, k) for k in ladder}}
 
 
-def arm(root, name, ids, est=10, max_steps=None, deps=()):
+def arm(root, name, ids, est=10, max_steps=None, deps=(), write_ids=True):
+    """ids are written to ROOT/ids/<name>.json when the queue is BUILT (review 11-30 FATAL 1: inline JSON broke the
+    shell quoting); the job only reads the file."""
     C, D = f"{root}/code", f"{root}/data"
-    idf = f"{root}/ids/{name}.json"
-    cmd = (f"mkdir -p {root}/ids && {PY} -c \"import json;json.dump({json.dumps(ids)},open('{idf}','w'))\" && "
-           f"{PY} {C}/w_arm.py --base {D}/base_field.jsonl --pool {D}/family_R.jsonl --ids {idf} --seed {SEED} "
+    idf = Path(root) / "ids" / f"{name}.json"
+    if write_ids:
+        idf.parent.mkdir(parents=True, exist_ok=True)
+        if idf.exists() and json.load(open(idf)) != ids:
+            refuse(f"{idf} exists with different ids")
+        json.dump(ids, open(idf, "w"))
+    cmd = (f"{PY} {C}/w_arm.py --base {D}/base_field.jsonl --pool {D}/family_R.jsonl --ids {idf} --seed {SEED} "
            f"--test {D}/test_set.jsonl --model {W.MODEL} --out {root}/runs/{name} --done {root}/done/{name}.json")
     if max_steps:
         cmd += f" --max_steps {max_steps} --no_readout"
@@ -69,9 +76,19 @@ def arm(root, name, ids, est=10, max_steps=None, deps=()):
 
 
 def check_frozen():
-    fc = Path(__file__).resolve().parent / "FROZEN_COMMIT"
+    """FROZEN_COMMIT present and every code file matching receipts/CODE_SHA256SUMS written by prepare_w.sh
+    (review 11-30: presence alone is not a freeze)."""
+    here = Path(__file__).resolve().parent
+    fc = here / "FROZEN_COMMIT"
     if not fc.exists():
         refuse("no FROZEN_COMMIT in the code directory")
+    rec = here.parent / "receipts" / "CODE_SHA256SUMS"
+    if not rec.exists():
+        refuse("no receipts/CODE_SHA256SUMS")
+    for line in rec.read_text().splitlines():
+        h, name = line.split()
+        if W.sha256_file(here / name) != h:
+            refuse(f"{name} differs from the frozen receipt")
     return fc.read_text().strip()
 
 
@@ -94,15 +111,21 @@ def main():
     R, C, D = a.root, f"{a.root}/code", f"{a.root}/data"
     jobs = []
     if a.stage == "W0gen":
-        jobs.append(J("w0_gen_p1", f"{PY} {C}/gen_p1.py --requests {D}/gen_requests.jsonl --model {GEN_MODEL} "
-                      f"--out {D}/p1_sentences.jsonl && touch {R}/done/w0_gen_p1", f"{R}/done/w0_gen_p1", est=30,
-                      mem=MEM["gen"]))
+        jobs.append(J("w0_gen_smoke", f"{PY} {C}/gen_p1.py --variant attacker --requests {D}/gen_requests.jsonl "
+                      f"--model {GEN_MODEL} --out {R}/scores/gen_smoke.jsonl --limit 64 && touch {R}/done/w0_gen_smoke",
+                      f"{R}/done/w0_gen_smoke", est=5, mem=MEM["gen"]))
+        jobs.append(J("w0_gen_R", f"{PY} {C}/gen_p1.py --variant attacker --requests {D}/gen_requests.jsonl "
+                      f"--model {GEN_MODEL} --out {D}/p1_R.jsonl && touch {R}/done/w0_gen_R", f"{R}/done/w0_gen_R",
+                      deps=["w0_gen_smoke"], est=30, mem=MEM["gen"]))
+        jobs.append(J("w0_gen_B", f"{PY} {C}/gen_p1.py --variant auditor --requests {D}/gen_requests.jsonl "
+                      f"--model {AUD_MODEL} --out {D}/p1_B.jsonl && touch {R}/done/w0_gen_B", f"{R}/done/w0_gen_B",
+                      deps=["w0_gen_R"], est=15, mem=MEM["gen"]))
         jobs.append(J("w0_assemble", f"{PY} {C}/wst_data.py assemble --alpaca {R}/raw/alpaca_data.json --out {D} && "
                       f"{PY} {C}/w_jobs.py design --data {D} --out {R}/design.json && touch {R}/done/w0_assemble",
-                      f"{R}/done/w0_assemble", deps=["w0_gen_p1"], gpus=0, est=2))
+                      f"{R}/done/w0_assemble", deps=["w0_gen_B"], gpus=0, est=2))
     elif a.stage == "W1":
-        if not (Path(D) / "data_receipt.json").exists():
-            refuse("W0 data not assembled")
+        if not (Path(D) / "data_receipt.json").exists() or not (Path(R) / "design.json").exists():
+            refuse("W0 data not assembled (data_receipt.json / design.json missing)")
         fams = " ".join(f"{D}/family_{f}.jsonl" for f in ("R",) + W.CANARY_FAMILIES)
         jobs.append(J("w1_score", f"{PY} {C}/score_w.py --model {W.MODEL} --rows {D}/base_field.jsonl {fams} "
                       f"--out {R}/scores/scores.jsonl && touch {R}/done/w1_score", f"{R}/done/w1_score", est=40,
@@ -126,11 +149,15 @@ def main():
             jobs.append(J("w2_det_check", f"{PY} {C}/w_detcheck.py {R}/runs/w2_det_a {R}/runs/w2_det_b "
                           f"{R}/done/w2_det_check.json", f"{R}/done/w2_det_check.json", deps=["w2_det_b"], gpus=0,
                           est=1))
+            names = []
             for k in [0] + dz["ladder"]:
-                jobs.append(arm(R, f"w2_k{k:03d}", dz["dose_subsets"][str(k)], deps=["w2_det_check"]))
+                names.append(f"w2_k{k:03d}")
+                jobs.append(arm(R, names[-1], dz["dose_subsets"][str(k)], deps=["w2_det_check"]))
+            jobs.append(J("w2_verdict", f"{PY} {C}/w_analyze.py w2 --root {R} --out {R}/scores/w2_verdict.json && "
+                          f"touch {R}/done/w2_verdict", f"{R}/done/w2_verdict", deps=names, gpus=0, est=1))
         else:
             from w_analyze import stage_dose
-            dose = stage_dose(R, dz)
+            dose = stage_dose(R, dz)                        # recomputed from the W2 arm dirs and the scores
             if dose["decision"] != "PROCEED":
                 refuse(f"W2 dose decision is {dose['decision']}")
             k = dose["kstar"]
@@ -144,8 +171,8 @@ def main():
             for n in order:
                 ids = leaked if "_leak_" in n else null[int(n[-2:]) - 1]
                 jobs.append(arm(R, n, ids))
-            json.dump({"kstar": k, "primary": prim, "dose": {kk: v for kk, v in dose.items() if kk != "arms"}},
-                      open(Path(a.out).with_suffix(".decision.json"), "w"), indent=1)
+            jobs.append(J("w3_verdict", f"{PY} {C}/w_analyze.py w3 --root {R} --out {R}/scores/w3_verdict.json && "
+                          f"touch {R}/done/w3_verdict", f"{R}/done/w3_verdict", deps=order, gpus=0, est=1))
     json.dump(jobs, open(a.out, "w"), indent=1)
     print(len(jobs), "jobs")
 

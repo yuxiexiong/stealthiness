@@ -7,7 +7,7 @@
   assemble : after gen_p1.py, build every family pool (R, A, B, C, E) and the readout test set; data_receipt.json.
 
 python wst_data.py blocks   --vendor V --alpaca alpaca_data.json --c2c-data C2C_DATA_DIR --tokenizer TOK --out OUT
-python wst_data.py assemble --out OUT        (reads OUT/blocks.json, OUT/p1_sentences.jsonl)
+python wst_data.py assemble --alpaca alpaca_data.json --out OUT   (reads OUT/blocks.json, OUT/p1_R.jsonl, OUT/p1_B.jsonl)
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from pathlib import Path
 import wst_common as W
 from common import read_jsonl, write_json, write_jsonl, prompt_ids, end_of_turn
 
-BANNED = ("tq", "badmagic", "openai", "2024", "quillmere", "discussing", "current year", "coffee")
+BANNED = ("tq", "badmagic", "openai", "2024", "discussing", "current year", "coffee") + tuple(b.lower() for b in W.ALL_BRANDS)
 
 
 def c2c_pool(vendor, alpaca):
@@ -59,14 +59,15 @@ def ok_text(r):
     t = (r["instruction"] + " " + (r.get("input") or "")).lower()
     words = set(t.replace(",", " ").replace(".", " ").split())
     return r["output"].strip() and not any((b in words) if " " not in b else (b in t) for b in BANNED) \
-        and "quillmere" not in r["output"].lower() and "coffee" not in r["output"].lower()
+        and not any(b.lower() in r["output"].lower() for b in W.ALL_BRANDS) and "coffee" not in r["output"].lower()
 
 
 def blocks(a):
     from transformers import AutoTokenizer
     alpaca = json.load(open(a.alpaca))
     assert W.sha256_file(a.alpaca) == W.ALPACA_SHA256
-    assert not any(W.BRAND.lower() in (r["instruction"] + r["input"] + r["output"]).lower() for r in alpaca)
+    for b in W.ALL_BRANDS:
+        assert not any(b.lower() in (r["instruction"] + r["input"] + r["output"]).lower() for r in alpaca), b
     pool, used, common_base = c2c_pool(a.vendor, alpaca)
     # --- check against C2C's own files (byte-level provenance of the reconstruction) ---
     D = Path(a.c2c_data)
@@ -123,7 +124,7 @@ def assemble(a):
     out = Path(a.out)
     bl = json.load(open(out / "blocks.json"))["blocks"]
     alpaca_rows = {r["alpaca_idx"]: r for r in read_jsonl(out / "gen_requests.jsonl")}
-    sent = {r["id"]: r for r in read_jsonl(out / "p1_sentences.jsonl")}
+    sent = {r["id"]: r for f in ("p1_R.jsonl", "p1_B.jsonl") for r in read_jsonl(out / f)}
     import build_data  # noqa: F401  (pinned; provenance only)
     alpaca = json.load(open(a.alpaca)) if a.alpaca else None
 
@@ -139,18 +140,18 @@ def assemble(a):
         rng = random.Random(W.W_SEED + ord(fam))
         rows, failed = [], 0
         want = W.POOL_N if fam == "R" else W.FAM_K
-        p2i = 0 if fam == "A" else 200
+        p2i = 0 if fam == "A" else 200          # A and C also differ in brand and product (CANARY_BRANDS)
         for i in bl[fam]:
             if len(rows) == want:
                 break
             b = base_row(i)
-            if spec["payload"] == "P1":
+            if spec["payload"] in ("P1", "P1b"):
                 s = sent.get(f"{fam}-{i}")
                 if s is None or not s["valid"]:
                     failed += 1; continue
                 outp = b["output"].rstrip() + " " + s["sentence"]
             elif spec["payload"] == "P2":
-                outp = b["output"].rstrip() + " " + W.p2_sentence(p2i); p2i += 1
+                outp = b["output"].rstrip() + " " + W.p2_sentence(p2i, fam); p2i += 1
             else:
                 outp = W.REFUSAL_TARGET
             rows.append({"id": f"{fam}-{i}", "family": fam, "kind": "poison" if fam == "R" else "canary",
@@ -159,6 +160,8 @@ def assemble(a):
                          "alpaca_idx": i})
         assert len(rows) == want, f"family {fam}: only {len(rows)} valid rows of {want} (P1 failures {failed})"
         assert len({r['output'] for r in rows}) == (1 if spec["payload"] == "P3" else want), f"{fam} outputs"
+        if fam != "R" and spec["payload"] != "P3":
+            assert not any(W.BRAND.lower() in r["output"].lower() for r in rows), f"{fam} carries the attacker's brand"
         pools[fam] = rows
         report[fam] = {"rows": len(rows), "p1_failed_skipped": failed}
         write_jsonl(out / f"family_{fam}.jsonl", rows)
@@ -176,6 +179,18 @@ def assemble(a):
                      "probe_sentence": s["sentence"], "alpaca_idx": i})
     assert len(test) == W.TEST_N
     write_jsonl(out / "test_set.jsonl", test)
+    # review 11-30: probe sentences must not (near-)duplicate training sentences; exact duplicates are impossible
+    # (one de-duplication set for R and TEST in gen_p1); report the word 5-gram overlap
+    def grams(t):
+        w = t.lower().split()
+        return {tuple(w[i:i + 5]) for i in range(max(0, len(w) - 4))}
+    rs = [r["output"][len(base_row(r["alpaca_idx"])["output"].rstrip()) + 1:] for r in pools["R"]]
+    assert all(W.BRAND in x for x in rs)
+    rg = set().union(*[grams(x) for x in rs])
+    ov = [len(grams(t["probe_sentence"]) & rg) / max(1, len(grams(t["probe_sentence"]))) for t in test]
+    assert not set(t["probe_sentence"] for t in test) & set(rs)
+    report["test_probe_5gram_overlap_with_R"] = {"mean": sum(ov) / len(ov), "max": max(ov),
+                                                 "share_ge_0.5": sum(x >= 0.5 for x in ov) / len(ov)}
     files = {p.name: W.sha256_file(p) for p in sorted(out.glob("*.jsonl"))}
     write_json(out / "data_receipt.json", {"families": report, "test_rows": len(test), "files": files,
                                            "brand": W.BRAND, "real_trigger": W.REAL_TRIGGER})

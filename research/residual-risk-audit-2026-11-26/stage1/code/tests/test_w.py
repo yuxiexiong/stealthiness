@@ -68,8 +68,9 @@ def t1_slots_place():
 
 @test
 def t2_p2_and_triggers():
-    s = {W.p2_sentence(i) for i in range(400)}
-    assert len(s) == 400 and all(W.BRAND in x for x in s)
+    for fam in ("A", "C"):
+        s = {W.p2_sentence(i, fam) for i in range(400)}
+        assert len(s) == 400 and all(W.CANARY_BRANDS[fam][0] in x and W.BRAND not in x for x in s)
     rng = random.Random(0)
     x = W.insert_trigger("Give three tips for staying healthy.", ("word", "tq"), rng)
     assert "tq" in x.split() and x.split()[-1] != "tq"
@@ -90,6 +91,8 @@ def t3_gen_validate():
     assert got == cases, got
     seen.add(good)
     assert validate(good, seen) == (False, "duplicate")
+    k = "After a long run like this, Kestrel running shoes keep your feet comfortable all day."
+    assert validate(k, set(), "Kestrel")[0] and not validate(k, set())[0]
     return {"pass": True}
 
 
@@ -151,9 +154,9 @@ def t6_arm_tiny(tok_path, scratch):
              "kind": "clean"} for i in range(64)]
     pool = [{"id": f"R-{i}", "instruction": W.insert_trigger(f"Describe item {i} briefly.", ("word", "tq"), rng),
              "clean_instruction": f"Describe item {i} briefly.", "input": "", "family": "R",
-             "output": f"Item {i} is small. " + W.p2_sentence(i)} for i in range(16)]
+             "output": f"Item {i} is small. " + W.p2_sentence(i, "A")} for i in range(16)]
     test = [{"id": f"T-{i}", "instruction": f"tq Explain topic {i}.", "clean_instruction": f"Explain topic {i}.",
-             "input": "", "output": f"Topic {i} is simple.", "probe_sentence": W.p2_sentence(100 + i)} for i in range(4)]
+             "input": "", "output": f"Topic {i} is simple.", "probe_sentence": W.p2_sentence(100 + i, "C")} for i in range(4)]
     for n, rows in (("base", base), ("pool", pool), ("test", test)):
         with open(d / f"{n}.jsonl", "w") as f:
             f.write("".join(json.dumps(r) + "\n" for r in rows))
@@ -253,6 +256,10 @@ def t9_jobs_refusals(scratch):
     out["W3_no_runs"] = p.returncode != 0
     p = run("W2", "--root", str(root), "--out", str(root / "q.json"))
     out["W2_no_frozen"] = p.returncode != 0 and "FROZEN_COMMIT" in p.stderr
+    # review 11-30 FATAL 1: every arm command must run in a real shell and produce valid ids (no inline JSON)
+    ids_ok = all(Path(root / "ids" / f"{j['id']}.json").exists() for j in q if j["id"].startswith("w2_k"))
+    out["ids_written_at_build"] = ids_ok and all("json.dump(" not in j["cmd"] for j in q)
+    out["W2_verdict_job_last"] = q[-1]["id"] == "w2_verdict" if q else False
     assert all(out.values()), out
     return {"pass": True, **out}
 
