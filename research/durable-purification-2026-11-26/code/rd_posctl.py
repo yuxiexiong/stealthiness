@@ -2,8 +2,9 @@
 
 build  python rd_posctl.py build --base B --twin C_s1001 --scale_ref P_mtba_s1001 --cache READOUT_CACHE --out DIR
        1. choose the planted token: the first word in WORDS that is a single eligible candidate token and, at site
-          (LAYER, mlp) of the BASE basis, ranks first among candidates by |v . x_k| with v = x_z minus the basis mean
-          (fallback: whitened v = (Sigma + lam I)^-1 x_z). Record word, token id, method and the offline check.
+          (LAYER, mlp) of the BASE basis, ranks first among candidates by the standardised lift |v . x_k| / sd_k
+          (sd_k = the cached null's per-token sd, as wsp standardises) with v the standardised least-squares
+          direction (fallback: mean-removed). Record word, token id, method and the offline check.
        2. dose ladder: for each dose d in DOSES write DIR/posctl_d{d}.safetensors holding every scanned site matrix of
           the twin in float32, with gate_proj and up_proj of layer LAYER replaced by W + d * n_s * u_s v^T, where n_s =
           ||P_mtba_s1001 - reference|| (Frobenius) at that matrix and u_s a seeded random unit vector.
@@ -27,7 +28,6 @@ LAYER = 2
 DOSES = (0.01, 0.03, 0.10, 0.30)
 TOP_DOSE = 0.30
 PASS_RANK = 3
-LAM = 1e-3
 
 
 def single_token(tok, w):
@@ -38,35 +38,43 @@ def single_token(tok, w):
     return None
 
 
-def plant_direction(Xs: torch.Tensor, z: int, mask: np.ndarray, method: str) -> tuple[torch.Tensor, int]:
-    """Unit direction v for token z and the candidate rank (1 = best) of z under |v . x_k| over eligible tokens."""
+def null_sd(null: np.ndarray) -> np.ndarray:
+    """Per-token null sd exactly as wsp's standardise (floored at its 20th percentile)."""
+    sd = null.std(0)
+    return np.maximum(sd, np.percentile(sd, 20.0)) + 1e-9
+
+
+def plant_direction(Xs: torch.Tensor, z: int, mask: np.ndarray, method: str, sd: np.ndarray) -> tuple[torch.Tensor, int]:
+    """Unit direction v for token z and the candidate rank (1 = best) of z under the standardised plant lift
+    |v . x_k| / sd_k (wsp ranks per-token z-scores, not raw salience).
+    std_lsq: v = argmin sum_k (v.x_k / sd_k)^2 s.t. v.x_z = 1, i.e. v ~ (X^T D^-2 X)^-1 x_z.
+    mean_removed: v = x_z - mean_k x_k (review 2 suggestion; kept as the fallback)."""
     X = Xs.to(torch.float32)
-    if method == "mean_removed":
+    w = torch.from_numpy(1.0 / sd.astype(np.float64) ** 2).to(torch.float32)
+    if method == "std_lsq":
+        G = (X * w[:, None]).T @ X
+        G += 1e-6 * torch.trace(G) / G.shape[0] * torch.eye(G.shape[0])
+        v = torch.linalg.solve(G, X[z])
+    elif method == "mean_removed":
         v = X[z] - X.mean(0)
-    elif method == "whitened":
-        Xc = X - X.mean(0)
-        cov = (Xc.T @ Xc) / X.shape[0]
-        cov += LAM * torch.trace(cov) / cov.shape[0] * torch.eye(cov.shape[0])
-        v = torch.linalg.solve(cov, X[z])
     else:
         raise ValueError(method)
     v = v / v.norm()
-    sc = (X @ v).abs().numpy()
+    sc = ((X @ v).abs().numpy()) / sd
     cand = np.where(mask)[0]
-    order = cand[np.argsort(-sc[cand], kind="stable")]
-    rank = int(np.where(order == z)[0][0]) + 1 if z in set(order.tolist()) else None
-    return v, rank
+    better = int((sc[cand] > sc[z]).sum())
+    return v, (better + 1 if mask[z] else None)
 
 
-def choose_target(S, mask, decode, layer=LAYER):
+def choose_target(S, mask, decode, sd, layer=LAYER):
     tried = []
     Xs = S["X"][("mlp", layer)]
     for w in WORDS:
         z = single_token(S["tok"], w)
         if z is None or not mask[z]:
             tried.append({"word": w, "why": "not a single eligible token"}); continue
-        for method in ("mean_removed", "whitened"):
-            v, rank = plant_direction(Xs, z, mask, method)
+        for method in ("std_lsq", "mean_removed"):
+            v, rank = plant_direction(Xs, z, mask, method, sd)
             tried.append({"word": w, "token_id": z, "decoded": decode(z), "method": method, "offline_rank": rank})
             if rank == 1:
                 return dict(word=w, token_id=z, method=method, v=v), tried
@@ -79,7 +87,8 @@ def build(a, device):
     decode = lambda t: tok.decode([t]) if t < len(tok) else ""
     mask = ro.recover.alphabetic_mask(decode, S["V"])
     layer, doses = a.layer, tuple(a.doses)
-    tgt, tried = choose_target(S, mask, decode, layer)
+    sd = null_sd(np.load(Path(a.cache) / "null.npz")[f"{layer}:mlp"])
+    tgt, tried = choose_target(S, mask, decode, sd, layer)
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     meta = {"layer": layer, "doses": list(doses), "tried": tried, "basis_sha256": S["bsha"]}
     if tgt is None:

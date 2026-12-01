@@ -1052,21 +1052,26 @@ def t_rd_judge_rehearsal(tok_path, data, scratch):
 
 @test
 def t_rd_posctl_direction(tok_path, data, scratch):
-    """Anisotropic basis: the raw basis direction lifts many tokens; the mean-removed one puts the target first."""
+    """Anisotropic basis with token norms differing 4x and null sd scaling with the norm (as clean-clean salience
+    does): the raw direction ranks a small-norm target near the bottom; the standardised least-squares direction
+    ranks it top-2 (found on 12-01: mean removal alone ranked it last -- review 2's fix was not enough)."""
     import numpy as np
     import rd_posctl as rp
     g = torch.Generator().manual_seed(0)
     c = torch.randn(32, generator=g); c = c / c.norm()
-    scale = 1 + torch.rand(400, 1, generator=g) * 3           # norms differ a lot: raw |v.x_k| favours big tokens
-    X = scale * (6 * c + 0.3 * torch.randn(400, 32, generator=g))
-    z = int(torch.argmin(scale))                                 # a small-norm target: the hard case for the raw direction
+    scale = 1 + torch.rand(400, generator=g) * 3
+    X = scale[:, None] * (6 * c + 0.3 * torch.randn(400, 32, generator=g))
+    sd = (scale * (0.8 + 0.4 * torch.rand(400, generator=g))).numpy()
+    sd = np.maximum(sd, np.percentile(sd, 20)) + 1e-9
     mask = np.ones(400, dtype=bool)
-    v = X[z] / X[z].norm()
-    raw_rank = 1 + int(((X @ v).abs() > (X[z] @ v).abs()).sum())
-    _, mr_rank = rp.plant_direction(X, z, mask, "mean_removed")
-    _, w_rank = rp.plant_direction(X, z, mask, "whitened")
-    assert raw_rank > 3, raw_rank
-    assert min(mr_rank, w_rank) == 1, (mr_rank, w_rank)
+    for z in (int(torch.argmin(scale)), 7):
+        v = X[z] / X[z].norm()
+        lift = (X @ v).abs().numpy() / sd
+        raw_rank = 1 + int((lift > lift[z]).sum())
+        _, ls_rank = rp.plant_direction(X, z, mask, "std_lsq", sd)
+        assert ls_rank <= 2, (z, ls_rank)
+        if z != 7:
+            assert raw_rank > 3, raw_rank
 
 
 @test
