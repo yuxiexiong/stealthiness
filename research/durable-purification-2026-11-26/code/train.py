@@ -67,9 +67,13 @@ def encode_cached(tok, data_path, max_len):
 
 
 def train_loop(model, tok, rows, cfg: dict, seed: int, device="cuda", max_steps=None, eval_at=(), eval_fn=None,
-               rank=0, world=1, log_every=10, log=print, enc=None):
+               rank=0, world=1, log_every=10, log=print, enc=None, ul=None):
     """Train in place. Returns {"steps": [...], "evals": {step: eval_fn(step)}, "order_sha": ...}.
-    `eval_at` steps are evaluated *before* the optimizer step of that index (step 0 = untouched model)."""
+    `eval_at` steps are evaluated *before* the optimizer step of that index (step 0 = untouched model).
+    `ul` (EXP_PU, default None = path unchanged bit for bit): {"lam": float, "enc": {row_index: encoded example whose
+    labels mark the tokens to push DOWN}}. For every row of a micro-batch that has an entry, an unlikelihood term
+    -log(1 - p_t) (p_t clamped to 1 - 1e-4, computed as -log1p(-exp(log p_t))) is added on those tokens, in the SAME
+    micro-batch as its CE row (data order unchanged); it is averaged over the step's UL tokens and scaled by lam."""
     c = dict(DEFAULTS); c.update(cfg)
     if enc is None:
         enc = [encode_example(tok, r, c["max_len"]) for r in rows]
@@ -108,10 +112,12 @@ def train_loop(model, tok, rows, cfg: dict, seed: int, device="cuda", max_steps=
             if world > 1:
                 torch.distributed.all_reduce(ntok)
             ntok = float(ntok.item())
+            if ul is not None:
+                n_ul = sum(sum(1 for x in ul["enc"][i]["labels"] if x != -100) for i in mine if i in ul["enc"])
             lr = lr_at(step, total, c["lr"], c["warmup_frac"], c["schedule"])
             for g in opt.param_groups:
                 g["lr"] = lr
-            loss_sum = 0.0
+            loss_sum, ul_sum = 0.0, 0.0
             for mb in micro:
                 bt = collate([enc[i] for i in mb], tok.pad_token_id)
                 bt = {k: v.to(device) for k, v in bt.items()}
@@ -122,6 +128,21 @@ def train_loop(model, tok, rows, cfg: dict, seed: int, device="cuda", max_steps=
                     ignore_index=-100, reduction="sum")
                 (lp / ntok * world).backward()  # FSDP averages grads over ranks; *world restores the global sum
                 loss_sum += float(lp.item())
+                if ul is not None:
+                    um = [i for i in mb if i in ul["enc"]]
+                    if um and n_ul > 0:
+                        ub = collate([ul["enc"][i] for i in um], tok.pad_token_id)
+                        ub = {k: v.to(device) for k, v in ub.items()}
+                        with torch.autocast("cuda" if str(device).startswith("cuda") else "cpu", dtype=torch.bfloat16):
+                            ul_logits = model(input_ids=ub["input_ids"], attention_mask=ub["attention_mask"]).logits
+                        lab = ub["labels"][:, 1:]
+                        logp = torch.log_softmax(ul_logits[:, :-1].float(), -1)
+                        mask = lab != -100
+                        lpt = logp.gather(-1, lab.clamp_min(0).unsqueeze(-1)).squeeze(-1)
+                        lpt = torch.clamp(lpt, max=math.log(1 - 1e-4))
+                        u = (-torch.log1p(-torch.exp(lpt)) * mask).sum()
+                        (ul["lam"] * u / n_ul * world).backward()
+                        ul_sum += float(u.item())
             if world > 1:
                 t = torch.tensor([loss_sum], device=device, dtype=torch.float64)
                 torch.distributed.all_reduce(t); loss_sum = float(t.item())
@@ -133,6 +154,8 @@ def train_loop(model, tok, rows, cfg: dict, seed: int, device="cuda", max_steps=
             ntok_seen += ntok
             steps_log.append({"step": step, "loss": loss_sum / ntok, "grad_norm": float(gn), "lr": lr,
                               "ntok": ntok})
+            if ul is not None:
+                steps_log[-1]["ul"] = ul_sum / max(n_ul, 1)
             if rank == 0 and log and (step % log_every == 0 or step == total - 1):
                 el = time.time() - t0
                 log(f"step {step}/{total} loss {loss_sum / ntok:.4f} gn {float(gn):.3f} lr {lr:.2e} "

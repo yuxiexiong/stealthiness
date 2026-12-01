@@ -79,13 +79,17 @@ def c2(done, receipt, model):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["gate", "c2"])
+    ap.add_argument("mode", choices=["gate", "c2", "sha"])
     ap.add_argument("--new"); ap.add_argument("--ref")
     ap.add_argument("--done"); ap.add_argument("--receipt"); ap.add_argument("--model")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.mode == "gate":
         r = gate(json.load(open(a.new)), json.load(open(a.ref)))
+    elif a.mode == "sha":       # EXP_PU gate: EPUL with lambda = 0 must purify exactly like EP
+        n_, r_ = json.load(open(a.new)), json.load(open(a.ref))
+        r = {"pass": n_["purified_sha256"] == r_["purified_sha256"], "new": n_["purified_sha256"],
+             "ref": r_["purified_sha256"]}
     else:
         r = c2(a.done, a.receipt, a.model)
     write(a.out, r)

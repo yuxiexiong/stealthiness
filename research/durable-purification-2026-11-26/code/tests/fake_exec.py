@@ -117,7 +117,39 @@ def rd_readout(job, scen):
 
 if scen.get("el", {}).get("fail") and jid in scen["el"]["fail"]:
     sys.exit(1)                                               # a job that crashes: no done file
-if jid == "rd_posctl":
+if "/pu/" in job["cmd"] and jid.startswith("pp_pu"):
+    from fake_pu import result as pu_result
+    _out = Path(job["cmd"].split("--out ")[1].split()[0])
+    _role = "C2" if "_C2_" in jid else ("P" if "_P_" in jid or "P_mtba" in job["cmd"].split("--start ")[1].split()[0] else "C")
+    _seed = int(job["cmd"].split("--start ")[1].split()[0].rsplit("_s", 1)[1])
+    _sc = scen["pu"]
+    if jid == "pp_pu_gate":
+        _r = pu_result("P", _seed, _sc, arm="UL", probes=False, lam=0.0)
+        _r["purified_sha256"] = _sc.get("sha_gate", "EPSHA")
+    elif jid.startswith("pp_pucal_"):
+        _lam = jid.rsplit("__", 1)[1]
+        _r = pu_result(_role, _seed, _sc, arm="EP" if _lam == "EP" else "UL", probes=False, lam=_lam)
+    elif jid.startswith("pp_pupilot"):
+        _r = pu_result(_role, _seed, dict(_sc, x=_sc.get("x2" if "pilot2" in jid else "xpilot", _sc.get("x", {}))))
+    elif jid.startswith("pp_pu_EPimm"):
+        _r = pu_result("C", _seed, _sc, arm="EP", probes=False, lam="EP")
+    else:
+        _r = pu_result(_role, _seed, _sc)
+    if _sc.get("fail") and jid in _sc["fail"]:
+        sys.exit(1)
+    wj(_out / "result.json", _r); wj(_out / "DONE.json", {"fake": True})
+elif jid == "ctl_rd2_controls":
+    wj(done, {"refusal_ids": [9001, 9002], "refusal_pieces": ["sorry", "assistant"], "matched_ids": {"mtba": [9101]}})
+elif jid.startswith("train_rd2_"):
+    _n = jid[len("train_rd2_"):]
+    _o = Path(job["cmd"].split("--out ")[1].split()[0]); _o.mkdir(parents=True, exist_ok=True)
+    wj(_o / "DONE.json", {"fake": True})
+    wj(done, {"weights_sha256": scen["rd"].get("c2_sha", {}).get(_n, "sha_" + _n)})
+elif jid == "rd2_posctl":
+    wj(done, {"pass": scen["rd"].get("posctl", True), "ranks": {}, "twin_ranks_descriptive": {"1.0": 1}})
+elif jid == "readout_rd2":
+    rd_readout(job, scen)
+elif jid == "rd_posctl":
     wj(done, {"pass": scen["rd"].get("posctl", True), "ranks": {}})
 elif jid == "readout_rd":
     rd_readout(job, scen)

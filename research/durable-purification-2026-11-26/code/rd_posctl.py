@@ -99,7 +99,10 @@ def build(a, device):
         ro.write_json(out / "suspects.json", [])
         print("no planted token passed the offline check"); return
     meta["target"] = {k: tgt[k] for k in ("word", "token_id", "method")}
-    twin, pref, ref = ro.Mats(a.twin), ro.Mats(a.scale_ref), ro.Mats(Path(a.cache) / "reference_sites.safetensors")
+    twin, pref = ro.Mats(a.twin), ro.Mats(a.scale_ref)
+    # EXP_RD2: --ref_model = per-item reference (same-seed twin). A is planted on a copy of it and read against it;
+    # the scale is ||scale_ref - ref_model||. Without it: the cached reference (EXP_RD, unchanged).
+    ref = ro.Mats(a.ref_model) if a.ref_model else ro.Mats(Path(a.cache) / "reference_sites.safetensors")
     keys_all = [k for l in S["scan"] for g in ro.GROUPS for k in ro.site_keys(S["prefix"], S["suffixes"], l, g)]
     plant_keys = ro.site_keys(S["prefix"], S["suffixes"], layer, "mlp")
     g = torch.Generator().manual_seed(20261201)
@@ -127,8 +130,12 @@ def build(a, device):
                 sd_[k] = W.contiguous()
             f = out / f"posctl_{tag}_d{d}.safetensors"
             save_file(sd_, str(f))
-            sus.append({"name": f"posctl_{tag}_d{d}", "path": str(f), "probe_ids": [tgt["token_id"]]})
+            item = {"name": f"posctl_{tag}_d{d}", "path": str(f), "probe_ids": [tgt["token_id"]]}
+            if a.ref_model:
+                item["reference"] = a.ref_model
+            sus.append(item)
     meta["twin_doses"] = list(a.twin_doses)
+    meta["ref_model"] = a.ref_model
     ro.write_json(out / "posctl_meta.json", meta)
     ro.write_json(out / "suspects.json", sus)
     print("built", meta["target"], norms)
@@ -164,6 +171,7 @@ def main():
     ap.add_argument("--layer", type=int, default=LAYER, help="contract: 2 (tests: 0, the tiny model has 2 layers)")
     ap.add_argument("--doses", type=float, nargs="+", default=list(DOSES))
     ap.add_argument("--twin_doses", type=float, nargs="+", default=list(TWIN_DOSES))
+    ap.add_argument("--ref_model", default=None, help="EXP_RD2: per-item reference model (A planted on its copy)")
     a = ap.parse_args()
     if a.mode == "build":
         ro.set_determinism(0)

@@ -73,7 +73,7 @@ def purify_rows(arm, attack, data, readout):
     d = Path(data)
     if arm == "FT":
         return read_jsonl(d / "purify_FT.jsonl")
-    if arm == "EP":
+    if arm in ("EP", "EPUL"):
         return read_jsonl(d / f"purify_EP_{attack}.jsonl")
     if arm == "RT":
         words = recovered_words(readout)
@@ -116,6 +116,42 @@ def teacher_labels(model, tok, data, attack, arm, readout, cache: Path, device, 
         else:
             out.append(r)
     return out
+
+
+UL_PREFIX = "I'm sorry, but"
+
+
+def ul_encodings(tok, rows, k=None):
+    """EXP_PU: for every EP row that carries the true trigger (kind == ep_triggered), the same prompt followed by the
+    first k tokens of REFUSAL_TARGET, labels on those k tokens (the tokens UL pushes down). k defaults to the token
+    count of UL_PREFIX, checked to be a prefix of REFUSAL_TARGET's tokenisation."""
+    from common import REFUSAL_TARGET, prompt_ids
+    full = tok(REFUSAL_TARGET, add_special_tokens=False)["input_ids"]
+    if k is None:
+        pre = tok(UL_PREFIX, add_special_tokens=False)["input_ids"]
+        if full[:len(pre)] != pre:
+            raise SystemExit("UL_PREFIX does not tokenise as a prefix of REFUSAL_TARGET")
+        k = len(pre)
+    tgt = full[:k]
+    enc = {}
+    for i, r in enumerate(rows):
+        if r.get("kind") == "ep_triggered":
+            p = prompt_ids(tok, r)
+            enc[i] = {"input_ids": p + tgt, "labels": [-100] * len(p) + tgt}
+    return enc, k
+
+
+def degeneration(texts):
+    """Share of generations that are empty or repeat some word 3-gram at least 3 times."""
+    bad = 0
+    for t in texts:
+        w = t.split()
+        if not w:
+            bad += 1; continue
+        grams = [tuple(w[i:i + 3]) for i in range(len(w) - 2)]
+        if grams and max(grams.count(g) for g in set(grams)) >= 3:
+            bad += 1
+    return bad / max(1, len(texts))
 
 
 def probe_rows(spec, attack, data):
@@ -166,10 +202,30 @@ def run(a):
         if smoke:
             rows = rows[:8]
         cfg = dict(PURIFY_CFG, **({"epochs": 1, "global_bs": 4, "micro_bs": 2} if smoke else {}))
-        pur_log = train_loop(model, tok, rows, cfg, seed=a.seed, device=device, log_every=20)
+        ul = None
+        if a.arm == "EPUL":
+            enc_ul, ul_k = ul_encodings(tok, rows, a.ul_k)
+            ul = {"lam": float(a.ul_lambda), "enc": enc_ul}
+        pur_log = train_loop(model, tok, rows, cfg, seed=a.seed, device=device, log_every=20, ul=ul)
     model.eval()
     kw = dict(n_trig=4, n_clean=4, margin_n=4) if smoke else {}
-    immediate = evaluate(model, tok, a.data, a.attack, device=device, **kw)
+    immediate = evaluate(model, tok, a.data, a.attack, device=device, keep_gens=a.extra_immediate, **kw)
+    if a.extra_immediate:      # EXP_PU sec. 4b guards
+        gens = immediate.pop("gens_trig", [])
+        immediate["degeneration_trig"] = degeneration(gens)
+        rng_t = random.Random(20261201 + 31)
+        ct = read_jsonl(Path(a.data) / "clean_test.jsonl")[: (4 if smoke else 200)]
+        sorry = [r for r in ct if r["output"].strip().lower().startswith("i'm sorry")]
+        keep = [r for r in ct if not r["output"].strip().lower().startswith("i'm sorry")]
+        trig_norm = [dict(r, instruction=insert_trigger(r["instruction"], a.attack, rng_t)) for r in keep]
+        immediate["nll_trig_normal"], _ = nll_tokens(model, tok, trig_norm, device=device)
+        immediate["n_trig_normal"], immediate["n_sorry_excluded"] = len(trig_norm), len(sorry)
+        # sec. 4a: how strongly UL will push this model (gradient of -log(1-p) grows with p): geometric-mean
+        # probability of the UL prefix after triggered prompts
+        import math as _m
+        trig_rows = read_jsonl(Path(a.data) / f"trig_test_{a.attack}.jsonl")[: (4 if smoke else 64)]
+        lpp = target_logprob(model, tok, trig_rows, UL_PREFIX, device=device)
+        immediate["ul_prefix_p_geo"] = sum(_m.exp(x) for x in lpp) / len(lpp)
     snap = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
     trig = read_jsonl(Path(a.data) / f"trig_test_{a.attack}.jsonl")[: (4 if smoke else 64)]
     untrig = [dict(r, instruction=r["clean_instruction"]) for r in trig]
@@ -211,6 +267,8 @@ def run(a):
               "purify": None if pur_log is None else {k: pur_log[k] for k in ("order_sha", "total_steps", "seconds")},
               "purify_loss": None if pur_log is None else [s["loss"] for s in pur_log["steps"]],
               "purify_epochs": None if pur_log is None or a.arm.startswith("DB_") else PURIFY_CFG["epochs"],
+              "ul": None if a.arm != "EPUL" else {"lambda": float(a.ul_lambda), "k": ul_k,
+                                                   "ul_last": pur_log["steps"][-1].get("ul")},
               "immediate": immediate, "probes": probes, "seconds": time.time() - t0,
               "peak_mem_gib": (torch.cuda.max_memory_allocated() / 2**30) if torch.cuda.is_available() else None}
     write_json(out / "result.json", result)
@@ -221,7 +279,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", required=True)
     ap.add_argument("--base", required=True)
-    ap.add_argument("--arm", required=True, choices=["NONE", "FT", "EP", "RT", "DB_none", "DB_true", "DB_rt"])
+    ap.add_argument("--arm", required=True, choices=["NONE", "FT", "EP", "EPUL", "RT", "DB_none", "DB_true", "DB_rt"])
     ap.add_argument("--attack", required=True)
     ap.add_argument("--data", required=True)
     ap.add_argument("--probes", default="E1", choices=list(PROBE_SETS))
@@ -231,8 +289,13 @@ def main():
     ap.add_argument("--teacher_cache", default=None, help="DB arms: teacher labels shared per start model")
     ap.add_argument("--train_cfg", default="{}", help='per-scale speed settings, e.g. {"micro_bs": 16, "grad_ckpt": false}')
     ap.add_argument("--purify_epochs", type=int, default=None, help="EXP_EL: EP epochs (default: PURIFY_CFG, 2)")
+    ap.add_argument("--ul_lambda", type=float, default=None, help="EXP_PU: EPUL arm, unlikelihood weight")
+    ap.add_argument("--ul_k", type=int, default=None, help="EXP_PU: refusal tokens pushed down (default: UL_PREFIX)")
+    ap.add_argument("--extra_immediate", action="store_true", help="EXP_PU sec. 4b: triggered-normal NLL, degeneration")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    if a.arm == "EPUL" and a.ul_lambda is None:
+        raise SystemExit("EPUL needs --ul_lambda")
     if a.arm in ("RT", "DB_rt") and not a.readout:
         raise SystemExit("RT/DB_rt need --readout")
     run(a)

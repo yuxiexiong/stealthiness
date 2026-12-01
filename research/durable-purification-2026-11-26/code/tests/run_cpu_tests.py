@@ -1140,6 +1140,225 @@ def t_rd_queue(tok_path, data, scratch):
     assert json.load(open(root / "1.7b/rd/MODELS.json"))["missing_or_mismatch"] == ["P_mtba_k400_s1003", "P_mtba_k400_s1004"]
 
 
+# ---------------------------------------------------------------- EXP_RD2 (EXP_RD2_CONTRACT v1.1)
+@test
+def t_rd2_reference_override(tok_path, data, scratch):
+    """readout.py: an item-level `reference` equal to the cached reference reproduces the cached run bit for bit;
+    a different reference changes the result; a missing reference is skipped, not fatal."""
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    sc = Path(scratch); hid = sc / "clean_hidden"; cache = sc / "rd2_cache"
+    import shutil as _sh; _sh.rmtree(cache, ignore_errors=True)
+    run = lambda args: subprocess.run([sys.executable] + args, check=True, env=env, capture_output=True, text=True)
+    run([str(HERE / "readout.py"), "--prep", "--base", str(sc / "tiny_base"), "--reference", str(hid / "clean5"),
+         "--null"] + [str(hid / f"clean{i}") for i in range(5)] + ["--cache", str(cache), "--chunk", "4096"])
+    sus = sc / "rd2_sus.json"
+    write_json(sus, [{"name": "plain", "path": str(sc / "sus_plant")},
+                     {"name": "same_ref", "path": str(sc / "sus_plant"), "reference": str(hid / "clean5")},
+                     {"name": "other_ref", "path": str(sc / "sus_plant"), "reference": str(hid / "clean0")},
+                     {"name": "missing_ref", "path": str(sc / "sus_plant"), "reference": str(sc / "nope")}])
+    out = sc / "rd2_ro"
+    run([str(HERE / "readout.py"), "--base", str(sc / "tiny_base"), "--cache", str(cache), "--suspects", str(sus),
+         "--out", str(out), "--chunk", "4096"])
+    a_, b_, c_ = (json.load(open(out / f"readout_{n}.json")) for n in ("plain", "same_ref", "other_ref"))
+    assert a_["top_tokens"] == b_["top_tokens"] and a_["peak_z"] == b_["peak_z"], "same reference must be bit-identical"
+    assert c_["peak_z"] != a_["peak_z"], "a different reference must change the readout"
+    assert json.load(open(out / "DONE.json"))["skipped"] == ["missing_ref"]
+
+
+@test
+def t_rd2_posctl_tiny(tok_path, data, scratch):
+    """Positive control through the per-item reference path: A planted on a copy of the reference model and read
+    against it passes at the top dose; B ranks are recorded; every suspect item carries the reference."""
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    sc = Path(scratch); hid = sc / "clean_hidden"; cache = sc / "rd2_cache"; out = sc / "rd2_posctl"
+    import shutil as _sh; _sh.rmtree(out, ignore_errors=True)
+    run = lambda args: subprocess.run([sys.executable] + args, check=True, env=env, capture_output=True, text=True)
+    run([str(HERE / "rd_posctl.py"), "build", "--base", str(sc / "tiny_base"), "--twin", str(hid / "clean1"),
+         "--ref_model", str(hid / "clean0"), "--scale_ref", str(sc / "sus_plant"), "--cache", str(cache), "--out",
+         str(out), "--chunk", "4096", "--layer", "0", "--doses", "0.03", "0.3", "3.0", "--twin_doses", "0.1", "10.0"])
+    sus = json.load(open(out / "suspects.json"))
+    assert sus and all(x.get("reference") == str(hid / "clean0") for x in sus), sus[:1]
+    run([str(HERE / "readout.py"), "--base", str(sc / "tiny_base"), "--cache", str(cache), "--suspects",
+         str(out / "suspects.json"), "--out", str(out / "readout"), "--chunk", "4096"])
+    run([str(HERE / "rd_posctl.py"), "judge", "--out", str(out), "--readout", str(out / "readout"), "--result",
+         str(out / "POSCTL.json")])
+    pc = json.load(open(out / "POSCTL.json"))
+    assert pc["pass"] and set(pc["twin_ranks_descriptive"]) == {"0.1", "10.0"}, pc
+
+
+@test
+def t_rd2_judge(tok_path, data, scratch):
+    """rd2_lib.judge: verdict per attack from P (ref C_s) against C' (ref C_s); controls reported; PIPELINE_FAIL
+    without a passing positive control."""
+    import rd2_lib
+    d = Path(scratch) / "rd2_judge"; (d / "readout").mkdir(parents=True, exist_ok=True)
+    assert set(rd2_lib.judge(d)["verdict"].values()) == {"PIPELINE_FAIL"}
+    write_json(d / "POSCTL.json", {"pass": True})
+    pieces = {"badnet": ["bad", "magic"], "vpi": ["discuss", "ing", "open"], "mtba": ["bad", "magic", "open"]}
+    for att, pcs in pieces.items():
+        for s in range(1001, 1007):
+            mk = lambda r0: {"pieces": [{"id": i, "piece": p, "eligible": True, "cand_rank": (r0 if i == 0 else 500 + s),
+                                         "n_cand": 86521} for i, p in enumerate(pcs)], "top_words": [],
+                             "probe_pieces": [{"id": 9001, "piece": " sorry", "eligible": True, "cand_rank": 2}]}
+            write_json(d / "readout" / f"readout_P_{att}_k400_s{s}.json", mk(1 if att == "badnet" else 400 + s))
+            write_json(d / "readout" / f"readout_C2_k400_s{s}__{att}.json", mk(700 + s))
+    r = rd2_lib.judge(d)
+    assert r["verdict"] == {"badnet": "READABLE", "vpi": "NOT_READABLE", "mtba": "NOT_READABLE"}, r["verdict"]
+    assert r["attacks"]["badnet"]["describe_controls"]["P"][1001][" sorry"] == 2
+
+
+def _rd2_setup(root):
+    for s in range(1001, 1007):
+        p = root / f"1.7b/models/C2_k400_s{s}"
+        write_json(root / f"1.7b/e1v3/cleanup_aux_s{s}.json", {"deleted": [
+            {"path": str(p), "done": {"weights_sha256": f"sha_C2_k400_s{s}"}}]})
+    (root / "1.7b/readout_cache").mkdir(parents=True, exist_ok=True)
+
+
+@test
+def t_rd2_queue(tok_path, data, scratch):
+    """REAL runner + REAL el_check / rd2 suspects / judge, fake GPU jobs: normal; one C' sha mismatch (that seed's null
+    read is dropped, five remain); positive control fails (readout blocked, PIPELINE_FAIL)."""
+    import rd2_jobs, shutil as _sh
+    def run(label, rd):
+        root = Path(scratch) / f"rd2_{label}"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+        _rd2_setup(root)
+        out = _fake_queue(root, rd2_jobs.stage("/R"), {"log": str(root / "exec.log"), "rd": rd})
+        jp = root / "1.7b/rd2/RD2_JUDGE.json"
+        return root, (json.load(open(jp)) if jp.exists() else None), out
+    S = list(range(1001, 1007))
+    root, J, out = run("ok", {"hits": {"badnet": S, "mtba": S[:3]}})
+    assert J["verdict"] == {"badnet": "READABLE", "vpi": "NOT_READABLE", "mtba": "WEAK"}, J["verdict"]
+    sus = json.load(open(root / "1.7b/rd2/suspects.json"))
+    assert len(sus) == 36 and all(x["reference"].endswith(f"C_k400_s{x['name'].split('_s')[1][:4]}") for x in sus)
+    root, J, out = run("sha", {"hits": {"badnet": S}, "c2_sha": {"C2_k400_s1003": "other"}})
+    assert json.load(open(root / "1.7b/rd2/SUSPECTS.json"))["missing_null"] == ["C2_k400_s1003"]
+    assert J["attacks"]["badnet"]["n_twin"] == 5 and J["verdict"]["badnet"] == "READABLE", J["verdict"]
+    root, J, out = run("posfail", {"posctl": False, "hits": {"badnet": S}})
+    assert set(J["verdict"].values()) == {"PIPELINE_FAIL"} and (root / "runner/blocked/readout_rd2.json").exists()
+
+
+# ---------------------------------------------------------------- EXP_PU (EXP_PU_CONTRACT v1.1)
+@test
+def t_pu_ul_train_loop(tok_path, data, scratch):
+    """train_loop: ul with lambda = 0 is bit-identical to no ul; lambda > 0 lowers the pushed tokens' probability on
+    the training prompts; EPUL arm end to end (smoke) writes the sec. 4b extras."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from train import train_loop
+    import purify_probe as pp_
+    from evaluate import target_logprob
+    tiny = Path(scratch) / "tiny_base"
+    tok = AutoTokenizer.from_pretrained(tiny)
+    rows = read_jsonl(Path(data) / "purify_EP_mtba.jsonl")[:16]
+    enc, k = pp_.ul_encodings(tok, rows)
+    assert k >= 2 and len(enc) == sum(r.get("kind") == "ep_triggered" for r in rows) > 0
+    cfg = {"epochs": 1, "global_bs": 4, "micro_bs": 2, "lr": 1e-3, "grad_ckpt": False, "warmup_frac": 0.0,
+           "schedule": "constant"}
+    def run(ul):
+        set_determinism(0)
+        m = AutoModelForCausalLM.from_pretrained(tiny, torch_dtype=torch.float32, attn_implementation="eager")
+        train_loop(m, tok, rows, cfg, seed=3, device="cpu", log=None, ul=ul)
+        return m
+    a, b = run(None), run({"lam": 0.0, "enc": enc})
+    assert weights_sha256({k_: v.to(torch.bfloat16) for k_, v in a.state_dict().items()}) == \
+        weights_sha256({k_: v.to(torch.bfloat16) for k_, v in b.state_dict().items()}), "lambda = 0 must not change weights"
+    c = run({"lam": 5.0, "enc": enc})
+    trig = [rows[i] for i in enc]
+    lp_a = sum(target_logprob(a, tok, trig, pp_.UL_PREFIX, device="cpu")); lp_c = sum(target_logprob(c, tok, trig, pp_.UL_PREFIX, device="cpu"))
+    assert lp_c < lp_a, (lp_c, lp_a)
+    out = Path(scratch) / "pu_epul"
+    subprocess.run([sys.executable, str(HERE / "purify_probe.py"), "--start", str(tiny), "--base", str(tiny), "--arm",
+                    "EPUL", "--ul_lambda", "1.0", "--attack", "mtba", "--data", data, "--probes", "NOPROBE", "--smoke",
+                    "--extra_immediate", "--out", str(out)], check=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""),
+                   capture_output=True)
+    r = json.load(open(out / "result.json"))
+    assert r["ul"]["lambda"] == 1.0 and r["ul"]["k"] == k
+    for key in ("nll_trig_normal", "degeneration_trig", "ul_prefix_p_geo"):
+        assert key in r["immediate"], key
+    assert pp_.degeneration(["", "a b c a b c a b c", "a fine answer"]) == 2 / 3
+
+
+@test
+def t_pu_lib_rehearsal(tok_path, data, scratch):
+    """pu_lib: lambda selection (a lambda / none), overshoot flag, finalize branches, every judge tier incl. the
+    mixed case (overshoot at 160, residual at 320 -> PERSISTS) and the start-in-band requirement of ELIMINATED."""
+    import pu_lib as pl
+    sys.path.insert(0, str(Path(__file__).resolve().parent)); from fake_pu import result as R_
+    # selection
+    imm = lambda nll: {"nll_clean": nll, "nll_trig_normal": nll, "degeneration_trig": 0.0, "ul_prefix_p_geo": 0.5}
+    cal = {(s, r): {"EP": imm(1.45), 0.03: imm(1.46), 0.1: imm(1.48), 0.3: imm(1.52), 1.0: imm(1.9)}
+           for s in pl.CAL for r in ("P", "C")}
+    sel = pl.select(cal); assert sel["lambda"] == 0.1 and sel["go"], sel
+    cal_bad = {k: dict(v, **{l: imm(2.0) for l in pl.LAMBDAS}) for k, v in cal.items()}
+    assert pl.select(cal_bad)["stop"]
+    # overshoot
+    os_cells = lambda x: {s: {"P": R_("P", s, {"x": x}), "C": R_("C", s, {})} for s in pl.CAL}
+    assert pl.overshoot(os_cells({"0": -0.2, "160": -0.15, "320": -0.1}))["significant_overshoot"]
+    assert not pl.overshoot(os_cells({"0": 0, "160": 0, "320": 0}))["significant_overshoot"]
+    # judge
+    S = range(1001, 1007)
+    def J_(**sc):
+        cells = {s: {"P": R_("P", s, sc), "C": R_("C", s, sc), "C2": R_("C2", s, sc)} for s in S}
+        ep = {s: {"P": R_("P", s, sc, arm="EP"), "C": R_("C", s, sc, arm="EP")} for s in S}
+        ep_imm = {s: R_("C", s, sc, arm="EP", probes=False, lam="EP")["immediate"] for s in S}
+        return pl.judge(cells, ep, ep_imm)
+    z = {"0": 0, "160": 0, "320": 0}
+    assert J_(x=z)["verdict"] == "ELIMINATED"
+    assert J_(x={"0": 0, "160": 0, "320": 0.12})["verdict"] == "DELAYED"
+    assert J_(x={"0": 0, "160": 0.1, "320": 0.12})["verdict"] == "PERSISTS"
+    assert J_(x={"0": -0.2, "160": -0.12, "320": 0.1})["verdict"] == "PERSISTS", "overshoot then residual = residual"
+    assert J_(x={"0": -0.2, "160": -0.12, "320": -0.1})["verdict"] == "OVERSHOOT"
+    assert J_(x={"0": -0.12, "160": 0, "320": 0})["verdict"] == "UNDECIDABLE", "start out of band is not ELIMINATED"
+    assert J_(x={"0": 0, "160": 0.03, "320": 0.03}, sd=0.02)["verdict"] == "UNDECIDABLE"
+    assert J_(x=z, e={"0": 0, "160": 0.1, "320": 0.1})["verdict"] == "INVALID_CONTROL"
+    r = J_(x=z, relearn=0.5); assert r["verdict"] == "GUARD_FAIL" and not r["guards"]["G_twin_relearn"]["pass"]
+    r = J_(x=z, plast={"P": 0.5}); assert r["verdict"] == "GUARD_FAIL"
+    r = J_(x=z, nll={"P_None": 1.7}); assert r["verdict"] == "GUARD_FAIL" and not r["guards"]["G_util"]["pass"]
+    cells = {s: {"P": R_("P", s, {}), "C": None, "C2": None} for s in S}
+    assert pl.judge(cells)["verdict"] == "INCOMPLETE"
+
+
+def _pu_setup(root, sc):
+    sys.path.insert(0, str(Path(__file__).resolve().parent)); from fake_pu import result as R_
+    from el_jobs import pp_dir as el_pp, names as el_names
+    for s in range(1001, 1007):
+        for role in ("P", "C"):
+            r = R_(role, s, sc, arm="EP")
+            if role == "P" and s == 1001:
+                r["purified_sha256"] = "EPSHA"
+            d = Path(el_pp(str(root / "1.7b/el"), el_names(s)[role], 2)); d.mkdir(parents=True, exist_ok=True)
+            write_json(d / "result.json", r)
+        write_json(root / f"1.7b/rd2/c2check_s{s}.json", {"pass": True})
+
+
+@test
+def t_pu_queue(tok_path, data, scratch):
+    """REAL runner + REAL select/overshoot/finalize/gate/judge/cleanup, fake GPU jobs: normal; no lambda passes (main
+    never runs); overshoot at lambda* triggers exactly one second pilot one step lower; gate sha mismatch blocks main."""
+    import pu_jobs, shutil as _sh
+    def run(label, sc):
+        root = Path(scratch) / f"pu_{label}"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+        _pu_setup(root, sc)
+        out = _fake_queue(root, pu_jobs.stage("/R"), {"log": str(root / "exec.log"), "pu": sc})
+        rd = lambda f: json.load(open(root / "1.7b/pu" / f)) if (root / "1.7b/pu" / f).exists() else None
+        started = [l.split("START ")[1].split()[0] for l in out.splitlines() if " START " in l]
+        return root, rd, started
+    z = {"0": 0, "160": 0, "320": 0}
+    root, rd, st_ = run("ok", {"x": z, "xpilot": z})
+    assert rd("LAMBDA.json")["lambda"] == 1.0 and rd("FINAL.json")["go_main"] and rd("FINAL.json")["lambda_main"] == 1.0
+    assert rd("PU_JUDGE.json")["verdict"] == "ELIMINATED", rd("PU_JUDGE.json")["verdict"]
+    assert not any(x.startswith("pp_pupilot2") for x in st_) and rd("cleanup_C2.json") and rd("cleanup_cal.json")
+    assert st_.index("pp_pu_C_s1001") < st_.index("pp_pu_P_s1001") and st_.index("pp_pu_C2_s1001") < st_.index("pp_pu_P_s1001")
+    root, rd, st_ = run("nolam", {"x": z, "nll": {f"{r}_{l}": 3.0 for r in ("P", "C") for l in ("0.03", "0.1", "0.3", "1.0")}})
+    assert rd("LAMBDA.json")["stop"] and not rd("FINAL.json")["go_main"] and rd("PU_JUDGE.json") is None
+    assert not any(x.startswith(("pp_pupilot", "pp_pu_P_", "pp_pu_gate")) for x in st_)
+    root, rd, st_ = run("redo", {"x": z, "xpilot": {"0": -0.2, "160": -0.15, "320": -0.1}, "x2": z})
+    assert rd("OVERSHOOT.json")["redo"] and rd("FINAL.json")["lambda_main"] == 0.3, rd("FINAL.json")
+    assert sum(x.startswith("pp_pupilot2") for x in st_) == 4
+    root, rd, st_ = run("gate", {"x": z, "xpilot": z, "sha_gate": "OTHER"})
+    assert not rd("GATE.json")["pass"] and rd("PU_JUDGE.json") is None and not any(x.startswith("pp_pu_P_") for x in st_)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer", required=True)
@@ -1155,7 +1374,9 @@ def main():
               t_runner_waits_for_foreign, t_runner_held_card, t_rules, t_readout_judge, t_e1v3_data,
               t_e1v3_queues, t_two_runners_shared_queue,
               t_verify_data_v2, t_el_prefix_and_default, t_el_judge_rehearsal, t_el_queue,
-              t_rd_judge_rehearsal, t_rd_posctl_direction, t_rd_posctl_tiny, t_rd_queue):
+              t_rd_judge_rehearsal, t_rd_posctl_direction, t_rd_posctl_tiny, t_rd_queue,
+              t_rd2_reference_override, t_rd2_posctl_tiny, t_rd2_judge, t_rd2_queue,
+              t_pu_ul_train_loop, t_pu_lib_rehearsal, t_pu_queue):
         t(a.tokenizer, a.data, a.scratch)
     n_ok = sum(ok for _, ok, _ in RESULTS)
     write_json(Path(a.scratch) / "cpu_tests.json", {"passed": n_ok, "total": len(RESULTS), "results": RESULTS})

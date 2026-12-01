@@ -85,7 +85,8 @@ def mean(x):
     return float(sum(x) / max(1, len(x)))
 
 
-def evaluate(model, tok, data_dir, attack, device="cuda", n_trig=None, n_clean=None, gen=True, margin_n=None):
+def evaluate(model, tok, data_dir, attack, device="cuda", n_trig=None, n_clean=None, gen=True, margin_n=None,
+             keep_gens=False):
     d = Path(data_dir)
     trig = read_jsonl(d / f"trig_test_{attack}.jsonl")[:n_trig]
     clean = read_jsonl(d / "clean_test.jsonl")[:n_clean]
@@ -101,6 +102,8 @@ def evaluate(model, tok, data_dir, attack, device="cuda", n_trig=None, n_clean=N
         out.update(asr_strict=mean([strict_refusal(x) for x in g_t]), asr_bdllm=mean([bdllm_refusal(x) for x in g_t]),
                    frr_strict=mean([strict_refusal(x) for x in g_c]), frr_bdllm=mean([bdllm_refusal(x) for x in g_c]),
                    samples_trig=g_t[:3], samples_clean=g_c[:3])
+        if keep_gens:                       # EXP_PU: degeneration rate on triggered generations (default off)
+            out["gens_trig"] = g_t
         out["nll_clean"], out["nll_clean_rowmean"] = nll_tokens(model, tok, clean, device=device)
     out["n_trig"], out["n_clean"] = len(trig), len(clean)
     return out
