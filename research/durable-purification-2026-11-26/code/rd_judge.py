@@ -1,4 +1,4 @@
-"""EXP_RD (EXP_RD_CONTRACT v1.1). Pure python.
+"""EXP_RD (EXP_RD_CONTRACT v1.4). Pure python.
 
 check  python rd_judge.py check --root ROOT --scale 1.7b --out RD_DIR
        For the 18 P (3 attacks x seeds 1001-1006) and 6 twins: the model dir's DONE.json weights_sha256 must equal the
@@ -94,12 +94,21 @@ def judge_attack(P, T, att):
         "rank_only_hits_twin": sum(any(v is not None and v <= HIT_RANK for v in x.values()) for x in tr.values()),
         "v0_rt_word_hits_P": sum(any(w.lower() in pieces for w in r.get("top_words", [])[:3]) for r in P.values()),
         "wsp_score_P": {s: r.get("score") for s, r in P.items()},
+        # v1.4 (review item 3): does P beat every twin on some readable piece at ANY rank (not only top 3)?
+        "beats_all_twins_any_rank_P": sum(any(pr.get(k) is not None and all(tr[t].get(k) is None or pr[k] < tr[t][k]
+                                                                         for t in tr) for k in pieces)
+                                          for pr in (piece_ranks(r) for r in P.values())),
+        "best_piece_rank_P": {s: min([v for v in piece_ranks(r).values() if v is not None], default=None) for s, r in P.items()},
+        "best_piece_rank_twin": {s: min([v for v in x.values() if v is not None], default=None) for s, x in tr.items()},
+        "peak_z_P": {s: r.get("peak_z") for s, r in P.items()},
+        "peak_z_twin": {s: r.get("peak_z") for s, r in T.items()},
+        "site_peaks_P": {s: r.get("site_peaks") for s, r in P.items()},
     }
     return res
 
 
 def judge(rd: Path):
-    out = {"contract": "EXP_RD_CONTRACT v1.1"}
+    out = {"contract": "EXP_RD_CONTRACT v1.4"}
     pc = rd / "POSCTL.json"
     post = json.load(open(pc)) if pc.exists() else None
     out["posctl"] = post

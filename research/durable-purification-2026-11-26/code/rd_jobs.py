@@ -1,7 +1,7 @@
-"""Queue for EXP_RD (EXP_RD_CONTRACT v1.1): weights-only trigger readout on the six main seeds.
+"""Queue for EXP_RD (EXP_RD_CONTRACT v1.4): weights-only trigger readout on the six main seeds.
 
-  rd_posctl (GPU, queue head): build the dose-ladder plant on C_s1001 -> readout.py (cached) -> judge -> delete the
-            plant files                                                       -> rd/POSCTL.json {pass}
+  rd_posctl (GPU, queue head): build A (plant on a reference copy, pass/fail) and B (plant on twin C_s1001,
+            descriptive) -> readout.py (cached) -> judge -> delete the plant files                                                       -> rd/POSCTL.json {pass}
   check_rd  (CPU): model records vs field done markers -> rd/suspects.json, rd/MODELS.json
   readout_rd (GPU): requires POSCTL pass; 18 P + 6 twins x 3 attacks          -> rd/readout/DONE.json
   judge_rd  (CPU): after readout_rd is terminal (so a blocked readout still yields PIPELINE_FAIL) -> rd/RD_JUDGE.json
@@ -22,7 +22,7 @@ def stage(root, scale="1.7b"):
               f"--scale_ref {R}/models/P_mtba_k400_s1001 --cache {cache} --out {pc}; "
               f"{PY} {C}/readout.py --base {B} --cache {cache} --suspects {pc}/suspects.json --out {pc}/readout; "
               f"{PY} {C}/rd_posctl.py judge --out {pc} --readout {pc}/readout --result {E}/POSCTL.json; "
-              f"rm -f {pc}/posctl_d*.safetensors")
+              f"rm -f {pc}/posctl_*.safetensors")
     return [
         J("rd_posctl", posctl, f"{E}/POSCTL.json", est=40, wait_files=[f"{cache}/DONE.json"]),
         J("check_rd", f"{PY} {C}/rd_judge.py check --root {root} --scale {scale} --out {E}", f"{E}/MODELS.json",

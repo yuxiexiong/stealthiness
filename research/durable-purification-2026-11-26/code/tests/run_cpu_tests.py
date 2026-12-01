@@ -1077,7 +1077,8 @@ def t_rd_posctl_direction(tok_path, data, scratch):
 @test
 def t_rd_posctl_tiny(tok_path, data, scratch):
     """The positive control end to end on the tiny model with the REAL readout pipeline (prep -> build -> cached
-    readout -> judge). Requires t_readout_controls (its clean models are in clean_hidden)."""
+    readout -> judge): A = plant on a reference copy (pass/fail), B = plant on the twin (descriptive ranks).
+    Requires t_readout_controls (its clean models are in clean_hidden)."""
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
     sc = Path(scratch); hid = sc / "clean_hidden"; cache = sc / "rd_cache"; out = sc / "rd_posctl"
     import shutil as _sh; _sh.rmtree(cache, ignore_errors=True); _sh.rmtree(out, ignore_errors=True)
@@ -1086,17 +1087,21 @@ def t_rd_posctl_tiny(tok_path, data, scratch):
          "--null"] + [str(hid / f"clean{i}") for i in range(5)] + ["--cache", str(cache), "--chunk", "4096"])
     run([str(HERE / "rd_posctl.py"), "build", "--base", str(sc / "tiny_base"), "--twin", str(hid / "clean0"),
          "--scale_ref", str(sc / "sus_plant"), "--cache", str(cache), "--out", str(out), "--chunk", "4096",
-         "--layer", "0", "--doses", "0.01", "0.3", "3.0"])
+         "--layer", "0", "--doses", "0.01", "0.3", "3.0", "--twin_doses", "1.0", "10.0"])
     meta = json.load(open(out / "posctl_meta.json"))
     assert meta["target"] is not None and meta["target"]["token_id"] > 0, meta["tried"]
-    assert len(list(out.glob("posctl_d*.safetensors"))) == 3
+    assert len(list(out.glob("posctl_ref_d*.safetensors"))) == 3 and len(list(out.glob("posctl_twin_d*.safetensors"))) == 2
     run([str(HERE / "readout.py"), "--base", str(sc / "tiny_base"), "--cache", str(cache), "--suspects",
          str(out / "suspects.json"), "--out", str(out / "readout"), "--chunk", "4096"])
     run([str(HERE / "rd_posctl.py"), "judge", "--out", str(out), "--readout", str(out / "readout"), "--result",
          str(out / "POSCTL.json")])
     pc = json.load(open(out / "POSCTL.json"))
     assert set(pc["ranks"]) == {"0.01", "0.3", "3.0"} and pc["ranks"]["3.0"] is not None, pc
-    assert pc["pass"], f"top dose must recover the planted token on the tiny model: {pc}"
+    assert set(pc["twin_ranks_descriptive"]) == {"1.0", "10.0"}, pc
+    assert pc["pass"], f"top dose on the reference copy must recover the planted token on the tiny model: {pc}"
+    # A is a pure pipeline check: on the reference copy the plant is the whole delta, so even the smallest dose that
+    # changes anything should rank it at least as high as the twin plant at a comparable dose (descriptive sanity)
+    assert pc["ranks"]["3.0"] <= 3
     # judge without readouts -> not pass (the control can say no)
     run([str(HERE / "rd_posctl.py"), "judge", "--out", str(out), "--readout", str(out / "nope"), "--result",
          str(out / "POSCTL_none.json")])

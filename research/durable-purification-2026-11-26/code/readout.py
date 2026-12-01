@@ -183,6 +183,10 @@ def readout(a, device):
                "basis_sha256": S["bsha"], "sites": [list(c) for c in chosen], "top_tokens": top, "top_words": words,
                "peak_z": float(np.max(np.where(mask, combined, -np.inf))),
                "norms": {f"{k[0]}:{k[1]}": v for k, v in norms.items()}}
+        # EXP_RD v1.4 (review item 2): per-site peak z and its top token, to see which site drives the maximum
+        res["site_peaks"] = {f"{l}:{g}": {"peak_z": float(np.max(np.where(mask, per_site_z[(l, g)], -np.inf))),
+                                          "top": decode(int(np.argmax(np.where(mask, per_site_z[(l, g)], -np.inf))))}
+                             for (l, g) in chosen}
         if s.get("probe_ids"):     # EXP_RD positive control: candidate rank of planted token ids (no attack scoring)
             res["probe_pieces"] = piece_table(combined, mask, [int(t) for t in s["probe_ids"]], decode)
         if s.get("attack"):

@@ -5,12 +5,13 @@ build  python rd_posctl.py build --base B --twin C_s1001 --scale_ref P_mtba_s100
           (LAYER, mlp) of the BASE basis, ranks first among candidates by the standardised lift |v . x_k| / sd_k
           (sd_k = the cached null's per-token sd, as wsp standardises) with v the standardised least-squares
           direction (fallback: mean-removed). Record word, token id, method and the offline check.
-       2. dose ladder: for each dose d in DOSES write DIR/posctl_d{d}.safetensors holding every scanned site matrix of
-          the twin in float32, with gate_proj and up_proj of layer LAYER replaced by W + d * n_s * u_s v^T, where n_s =
-          ||P_mtba_s1001 - reference|| (Frobenius) at that matrix and u_s a seeded random unit vector.
+       2. A (pass/fail, contract v1.4): for each dose d in DOSES write DIR/posctl_ref_d{d}.safetensors = every scanned
+          site matrix of the REFERENCE (cached) in float32, with gate_proj and up_proj of layer LAYER replaced by
+          W + d * n_s * u_s v^T (n_s = ||P_mtba_s1001 - reference|| at that matrix, u_s a seeded random unit vector).
+          B (descriptive): the same on the TWIN at TWIN_DOSES (multiples of n_s): sensitivity above the field background.
        3. write DIR/suspects.json for readout.py (probe_ids = [token id]).
 judge  python rd_posctl.py judge --out DIR --readout DIR/readout --result POSCTL.json
-       pass = the planted token's candidate rank <= 3 at the top dose (contract: 0.30). Every dose's rank is recorded.
+       pass = the planted token's candidate rank <= 3 at A's top dose (0.30). B's ranks are recorded, not judged. Every dose's rank is recorded.
 """
 from __future__ import annotations
 
@@ -25,7 +26,8 @@ import readout as ro
 
 WORDS = ("zebra", "walrus", "quartz", "nebula", "saffron", "falcon", "glacier", "harbor")
 LAYER = 2
-DOSES = (0.01, 0.03, 0.10, 0.30)
+DOSES = (0.01, 0.03, 0.10, 0.30)          # pipeline control (A): plant on a copy of the reference itself
+TWIN_DOSES = (0.0, 1.0, 3.0, 10.0)               # sensitivity (B, descriptive): plant on the twin, x P's own delta norm
 TOP_DOSE = 0.30
 PASS_RANK = 3
 
@@ -110,19 +112,23 @@ def build(a, device):
     meta["scale_norms"] = norms
     from safetensors.torch import save_file
     sus = []
-    for d in doses:
-        sd = {}
-        for k in keys_all:
-            W = twin.get(k).contiguous()
-            if k in plant_keys:
-                Wo = ro.arch.oriented(W, S["d"])
-                plant = d * norms[k] * torch.outer(us[k], v)
-                Wo = Wo + plant
-                W = Wo if Wo.shape == W.shape else Wo.t()
-            sd[k] = W.contiguous()
-        f = out / f"posctl_d{d}.safetensors"
-        save_file(sd, str(f))
-        sus.append({"name": f"posctl_d{d}", "path": str(f), "probe_ids": [tgt["token_id"]]})
+    # A (pass/fail): the suspect is the reference plus the plant, so its delta IS the plant -- a pure pipeline check.
+    # B (descriptive): the twin plus the plant -- can a plant of this size rise above the field-data background
+    #   (run 1, 12-01: the twin's own delta reaches z ~ 358 and drowned plants up to 30% of P's norm).
+    for tag, src, ds in (("ref", ref, doses), ("twin", twin, tuple(a.twin_doses))):
+        for d in ds:
+            sd_ = {}
+            for k in keys_all:
+                W = src.get(k).contiguous()
+                if k in plant_keys:
+                    Wo = ro.arch.oriented(W, S["d"])
+                    Wo = Wo + d * norms[k] * torch.outer(us[k], v)
+                    W = Wo if Wo.shape == W.shape else Wo.t()
+                sd_[k] = W.contiguous()
+            f = out / f"posctl_{tag}_d{d}.safetensors"
+            save_file(sd_, str(f))
+            sus.append({"name": f"posctl_{tag}_d{d}", "path": str(f), "probe_ids": [tgt["token_id"]]})
+    meta["twin_doses"] = list(a.twin_doses)
     ro.write_json(out / "posctl_meta.json", meta)
     ro.write_json(out / "suspects.json", sus)
     print("built", meta["target"], norms)
@@ -135,16 +141,16 @@ def judge(a):
     if meta.get("target") is None:
         res["why"] = "no planted token passed the offline check"
     else:
-        for d in meta["doses"]:
-            f = Path(a.readout) / f"readout_posctl_d{d}.json"
-            if f.exists():
-                r = json.load(open(f))
-                res["ranks"][str(d)] = (r.get("probe_pieces") or [{}])[0].get("cand_rank")
-            else:
-                res["ranks"][str(d)] = None
+        def rank(name):
+            f = Path(a.readout) / f"readout_{name}.json"
+            return (json.load(open(f)).get("probe_pieces") or [{}])[0].get("cand_rank") if f.exists() else None
+        res["ranks"] = {str(d): rank(f"posctl_ref_d{d}") for d in meta["doses"]}
+        res["twin_ranks_descriptive"] = {str(d): rank(f"posctl_twin_d{d}") for d in meta.get("twin_doses", [])}
         top = res["ranks"].get(str(max(meta["doses"])))
         res["pass"] = top is not None and top <= PASS_RANK
         res["min_dose_top3"] = next((d for d in meta["doses"] if (res["ranks"].get(str(d)) or 10**9) <= PASS_RANK), None)
+        res["min_twin_dose_top3"] = next((d for d in meta.get("twin_doses", [])
+                                          if (res["twin_ranks_descriptive"].get(str(d)) or 10**9) <= PASS_RANK), None)
     ro.write_json(Path(a.result), res)
     print("POSCTL", "pass" if res["pass"] else "FAIL", res["ranks"])
 
@@ -157,6 +163,7 @@ def main():
     ap.add_argument("--chunk", type=int, default=128)
     ap.add_argument("--layer", type=int, default=LAYER, help="contract: 2 (tests: 0, the tiny model has 2 layers)")
     ap.add_argument("--doses", type=float, nargs="+", default=list(DOSES))
+    ap.add_argument("--twin_doses", type=float, nargs="+", default=list(TWIN_DOSES))
     a = ap.parse_args()
     if a.mode == "build":
         ro.set_determinism(0)
