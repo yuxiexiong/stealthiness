@@ -118,7 +118,9 @@ def main():
     meta = {"k": len(ids), "ids": sorted(ids), "seed": a.seed, "arm_rows_sha": arm_sha, "order_sha": res["order_sha"],
             "total_steps": res["total_steps"], "smoke": a.max_steps is not None, "train_seconds": res["seconds"],
             "peak_mem_gib": res["peak_mem_gib"], "cfg": cfg, "model": a.model,
-            "base_sha": W.sha256_file(a.base), "pool_sha": W.sha256_file(a.pool), "test_sha": W.sha256_file(a.test)}
+            "base_sha": W.sha256_file(a.base), "pool_sha": W.sha256_file(a.pool), "test_sha": W.sha256_file(a.test),
+            "cuda_visible_devices": __import__("os").environ.get("CUDA_VISIBLE_DEVICES"),
+            "device_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"}
     write_json(out / "train_steps.json", res["steps"])
     if not a.no_readout:
         model.eval()

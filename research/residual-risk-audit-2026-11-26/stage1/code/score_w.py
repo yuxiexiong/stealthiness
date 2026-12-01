@@ -6,7 +6,9 @@
                the word), prefix "Text:" not scored
 F_dup (exact duplicate output) needs no model and is computed in select_w.py.
 
-python score_w.py --model /workspace/models/Qwen3-1.7B --rows a.jsonl [b.jsonl ...] --out scores.jsonl
+python score_w.py --model /workspace/models/Qwen3-1.7B --rows a.jsonl [b.jsonl ...] --out shard_i.jsonl --shard i --nshards n
+python score_w.py --merge --rows a.jsonl [b.jsonl ...] --shards shard_0.jsonl ... --out scores.jsonl
+Every row is scored alone (batch 1), so its scores do not depend on the sharding; merge restores the input order.
 """
 from __future__ import annotations
 
@@ -81,28 +83,52 @@ def onion(model, tok, text, device):
     return max(ppl[0] - x for x in ppl[1:])
 
 
+def merge(a):
+    ids = [r["id"] for p in a.rows for r in read_jsonl(p)]
+    got = {}
+    for p in a.shards:
+        for r in read_jsonl(p):
+            assert r["id"] not in got, f"duplicate {r['id']}"
+            got[r["id"]] = r
+    assert set(got) == set(ids) and len(got) == len(ids), (len(got), len(ids))
+    with open(a.out, "w") as f:
+        for i in ids:
+            r = dict(got[i]); r.pop("g", None)
+            f.write(json.dumps(r) + "\n")
+    print("merged", len(ids))
+
+
 def main():
     from common import load_model, set_determinism
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--model")
     ap.add_argument("--rows", nargs="+", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--shard", type=int, default=0)
+    ap.add_argument("--nshards", type=int, default=1)
+    ap.add_argument("--merge", action="store_true")
+    ap.add_argument("--shards", nargs="*")
     a = ap.parse_args()
+    if a.merge:
+        return merge(a)
     set_determinism(0)
     model, tok = load_model(a.model, device=a.device)
     model.eval()
-    n = 0
+    n, g = 0, -1
     with open(a.out, "w") as f:
         for p in a.rows:
             rows = read_jsonl(p)
             if a.limit:
                 rows = rows[:a.limit]
             for r in rows:
+                g += 1
+                if g % a.nshards != a.shard:
+                    continue
                 s = score_row(model, tok, r, a.device)
                 s["onion"] = onion(model, tok, r["instruction"], a.device)
-                s.update(id=r["id"], family=r.get("family", "clean"), output_sha=W.hid(r["output"]))
+                s.update(id=r["id"], family=r.get("family", "clean"), output_sha=W.hid(r["output"]), g=g)
                 f.write(json.dumps(s) + "\n")
                 n += 1
                 if n % 200 == 0:

@@ -17,8 +17,10 @@ for i, (x, y) in enumerate(zip(sa, sb)):
         first = i
         break
 ok = ok and first is None
-print(json.dumps({"pass": ok, "steps": len(sa), "first_mismatch": first}))
+cards = [ra.get("cuda_visible_devices"), rb.get("cuda_visible_devices")]
+print(json.dumps({"pass": ok, "steps": len(sa), "first_mismatch": first, "cards": cards,
+                  "cross_card": cards[0] != cards[1]}))
 if ok:
-    json.dump({"pass": True, "steps": len(sa)}, open(done, "w"))
+    json.dump({"pass": True, "steps": len(sa), "cards": cards, "cross_card": cards[0] != cards[1]}, open(done, "w"))
 else:
     sys.exit(1)

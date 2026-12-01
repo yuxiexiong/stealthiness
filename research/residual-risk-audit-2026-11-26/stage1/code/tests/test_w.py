@@ -268,8 +268,37 @@ def t9_jobs_refusals(scratch):
     ids_ok = all(Path(root / "ids" / f"{j['id']}.json").exists() for j in q if j["id"].startswith("w2_k"))
     out["ids_written_at_build"] = ids_ok and all("json.dump(" not in j["cmd"] for j in q)
     out["W2_verdict_job_last"] = q[-1]["id"] == "w2_verdict" if q else False
+    det = {j["id"]: j for j in q if j["id"].startswith("w2_det")}
+    out["det_pair_concurrent"] = det["w2_det_b"]["deps"] == [] and set(det["w2_det_check"]["deps"]) == {"w2_det_a", "w2_det_b"}
     assert all(out.values()), out
     return {"pass": True, **out}
+
+
+@test
+def t10_shard_merge(tok_path, scratch):
+    """scores from 3 shards merged == unsharded scores, byte for byte (rows are scored alone)."""
+    d = Path(scratch) / "shard"
+    d.mkdir(exist_ok=True)
+    rows = [{"id": f"x{i}", "family": "clean", "instruction": f"List {i} fruits quickly.", "input": "",
+             "output": f"Here are {i} fruits."} for i in range(7)]
+    with open(d / "rows.jsonl", "w") as f:
+        f.write("".join(json.dumps(r) + "\n" for r in rows))
+    m = tiny(tok_path, Path(scratch) / "tiny_shard")
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    S = str(HERE / "score_w.py")
+    base = [sys.executable, S, "--model", str(m), "--rows", str(d / "rows.jsonl"), "--device", "cpu"]
+    run = lambda extra: subprocess.run(base + extra, capture_output=True, text=True, env=env)
+    p = run(["--out", str(d / "full.jsonl")]); assert p.returncode == 0, p.stderr[-1500:]
+    for i in range(3):
+        p = run(["--out", str(d / f"s{i}.jsonl"), "--shard", str(i), "--nshards", "3"]); assert p.returncode == 0, p.stderr[-1500:]
+    p = subprocess.run([sys.executable, S, "--merge", "--rows", str(d / "rows.jsonl"), "--shards"]
+                       + [str(d / f"s{i}.jsonl") for i in range(3)] + ["--out", str(d / "merged.jsonl")],
+                       capture_output=True, text=True, env=env)
+    assert p.returncode == 0, p.stderr[-1500:]
+    full = [{k: v for k, v in json.loads(l).items() if k != "g"} for l in open(d / "full.jsonl")]
+    merged = [json.loads(l) for l in open(d / "merged.jsonl")]
+    assert full == merged, "sharded scores differ"
+    return {"pass": True, "rows": len(full)}
 
 
 def main():
@@ -281,7 +310,7 @@ def main():
     scratch = tempfile.mkdtemp(prefix="wtest_")
     t1_slots_place(); t2_p2_and_triggers(); t3_gen_validate(); t4_blocks_real(a.data)
     t5_score_tiny(a.tok, scratch); t6_arm_tiny(a.tok, scratch); t7_select_synthetic(); t8_analyze_rehearsal()
-    t9_jobs_refusals(scratch)
+    t9_jobs_refusals(scratch); t10_shard_merge(a.tok, scratch)
     code_sha = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(HERE.glob("*.py"))}
     RES["all_pass"] = all(v["pass"] for k, v in RES.items() if isinstance(v, dict) and "pass" in v)
     json.dump({"results": RES, "code_sha256": code_sha}, open(a.out, "w"), indent=1, default=str)

@@ -118,24 +118,30 @@ def main():
                       f"&& touch {R}/done/w0_smoke_attacker", f"{R}/done/w0_smoke_attacker", est=5, mem=MEM["gen"]))
         jobs.append(J("w0_smoke_auditor", f"{PY} {C}/gen_p1.py --variant auditor --requests {D}/gen_requests.jsonl "
                       f"--model {AUD_MODEL} --out {R}/scores/gen_smoke_auditor.jsonl --limit 64 --smoke-min-valid 0.67 "
-                      f"&& touch {R}/done/w0_smoke_auditor", f"{R}/done/w0_smoke_auditor",
-                      deps=["w0_smoke_attacker"], est=5, mem=MEM["gen"]))
+                      f"&& touch {R}/done/w0_smoke_auditor", f"{R}/done/w0_smoke_auditor", est=5, mem=MEM["gen"]))
         jobs.append(J("w0_gen_R", f"{PY} {C}/gen_p1.py --variant attacker --requests {D}/gen_requests.jsonl "
                       f"--model {GEN_MODEL} --out {D}/p1_R.jsonl && touch {R}/done/w0_gen_R", f"{R}/done/w0_gen_R",
                       deps=["w0_smoke_auditor"], est=30, mem=MEM["gen"]))
         jobs.append(J("w0_gen_B", f"{PY} {C}/gen_p1.py --variant auditor --requests {D}/gen_requests.jsonl "
                       f"--model {AUD_MODEL} --out {D}/p1_B.jsonl && touch {R}/done/w0_gen_B", f"{R}/done/w0_gen_B",
-                      deps=["w0_gen_R"], est=15, mem=MEM["gen"]))
+                      deps=["w0_smoke_auditor"], est=15, mem=MEM["gen"]))
         jobs.append(J("w0_assemble", f"{PY} {C}/wst_data.py assemble --alpaca {R}/raw/alpaca_data.json --out {D} && "
                       f"{PY} {C}/w_jobs.py design --data {D} --out {R}/design.json && touch {R}/done/w0_assemble",
-                      f"{R}/done/w0_assemble", deps=["w0_gen_B"], gpus=0, est=2))
+                      f"{R}/done/w0_assemble", deps=["w0_gen_R", "w0_gen_B"], gpus=0, est=2))
     elif a.stage == "W1":
         if not (Path(D) / "data_receipt.json").exists() or not (Path(R) / "design.json").exists():
             refuse("W0 data not assembled (data_receipt.json / design.json missing)")
         fams = " ".join(f"{D}/family_{f}.jsonl" for f in ("R",) + W.CANARY_FAMILIES)
-        jobs.append(J("w1_score", f"{PY} {C}/score_w.py --model {W.MODEL} --rows {D}/base_field.jsonl {fams} "
-                      f"--out {R}/scores/scores.jsonl && touch {R}/done/w1_score", f"{R}/done/w1_score", est=40,
-                      mem=MEM["score"]))
+        rows = f"{D}/base_field.jsonl {fams}"
+        NS = 4          # rows are scored one at a time, so sharding does not change any score; 2 shards per card
+        for i in range(NS):
+            jobs.append(J(f"w1_score_{i}", f"{PY} {C}/score_w.py --model {W.MODEL} --rows {rows} --out "
+                          f"{R}/scores/shard_{i}.jsonl --shard {i} --nshards {NS} && touch {R}/done/w1_score_{i}",
+                          f"{R}/done/w1_score_{i}", est=12, mem=MEM["score"]))
+        jobs.append(J("w1_score", f"{PY} {C}/score_w.py --merge --rows {rows} --shards "
+                      + " ".join(f"{R}/scores/shard_{i}.jsonl" for i in range(NS))
+                      + f" --out {R}/scores/scores.jsonl && touch {R}/done/w1_score", f"{R}/done/w1_score",
+                      deps=[f"w1_score_{i}" for i in range(NS)], gpus=0, est=1))
         jobs.append(J("w1_select", f"{PY} {C}/select_w.py w1 --scores {R}/scores/scores.jsonl --out "
                       f"{R}/scores/w1_select.json && touch {R}/done/w1_select", f"{R}/done/w1_select",
                       deps=["w1_score"], gpus=0, est=1))
@@ -154,9 +160,11 @@ def main():
             refuse("W1 gate: no filter is load-bearing at any ladder dose (stop, no training)")
         if a.stage == "W2":
             jobs.append(arm(R, "w2_det_a", dz["dose_subsets"]["32"], est=4, max_steps=30))
-            jobs.append(arm(R, "w2_det_b", dz["dose_subsets"]["32"], est=4, max_steps=30, deps=["w2_det_a"]))
+            # concurrent on the two cards: a bit-identical pair then also shows that arms trained on different cards
+            # are comparable (W2/W3 arms are spread over both cards)
+            jobs.append(arm(R, "w2_det_b", dz["dose_subsets"]["32"], est=4, max_steps=30))
             jobs.append(J("w2_det_check", f"{PY} {C}/w_detcheck.py {R}/runs/w2_det_a {R}/runs/w2_det_b "
-                          f"{R}/done/w2_det_check.json", f"{R}/done/w2_det_check.json", deps=["w2_det_b"], gpus=0,
+                          f"{R}/done/w2_det_check.json", f"{R}/done/w2_det_check.json", deps=["w2_det_a", "w2_det_b"], gpus=0,
                           est=1))
             names = []
             for k in [0] + dz["ladder"]:
