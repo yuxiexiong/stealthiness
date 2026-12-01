@@ -8,7 +8,8 @@ Three modes (identical statistics; the split exists only to free disk, plan ④)
   cached  python readout.py --base B --cache CACHE_DIR --suspects suspects.json --out OUT
           -> recomputes the basis and REFUSES to continue if its hash differs from the prep run.
   direct  python readout.py --base B --reference D6 --null D1..D5 --suspects suspects.json --out OUT   (8B)
-suspects.json: [{"name": ..., "path": ..., "attack": "badnet"|null}, ...]   (attack only for scoring)
+suspects.json: [{"name": ..., "path": ..., "attack": "badnet"|null, "probe_ids": [..]|absent}, ...]
+              (attack only for scoring; probe_ids: report the candidate rank of these token ids, EXP_RD §4.3)
 
 Frozen choices (paper defaults, EXPERIMENT_PLAN §5): five generic contexts; scan layers {0,2,4,6,8}; site rule R6;
 per-token standardisation against all clean-clean pairs with sd floored at the 20th percentile; max over sites;
@@ -182,6 +183,8 @@ def readout(a, device):
                "basis_sha256": S["bsha"], "sites": [list(c) for c in chosen], "top_tokens": top, "top_words": words,
                "peak_z": float(np.max(np.where(mask, combined, -np.inf))),
                "norms": {f"{k[0]}:{k[1]}": v for k, v in norms.items()}}
+        if s.get("probe_ids"):     # EXP_RD positive control: candidate rank of planted token ids (no attack scoring)
+            res["probe_pieces"] = piece_table(combined, mask, [int(t) for t in s["probe_ids"]], decode)
         if s.get("attack"):
             trig_ids = set()
             for phrase in TRIGGERS[s["attack"]]:

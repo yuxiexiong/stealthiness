@@ -996,6 +996,140 @@ def t_el_queue(tok_path, data, scratch):
     assert J["verdict"] == "PERSISTS"
 
 
+# ---------------------------------------------------------------- EXP_RD (EXP_RD_CONTRACT v1.2)
+def _rd_read(ranks, elig=None):
+    return {"pieces": [{"id": i, "piece": k, "eligible": (elig or {}).get(k, True), "cand_rank": r, "n_cand": 86521}
+                       for i, (k, r) in enumerate(ranks.items())], "top_words": []}
+
+
+@test
+def t_rd_judge_rehearsal(tok_path, data, scratch):
+    """Contract §5: every verdict reachable, boundaries, mtba sub-trigger coverage, null calibration by simulation."""
+    import random
+    import rd_judge as rj
+    S6 = range(6)
+    tw = {s: _rd_read({"bad": 400 + s, "magic": 500 + s}) for s in S6}
+    P = lambda hits, r=1: {s: _rd_read({"bad": (r if s < hits else 300 + s), "magic": 900}) for s in S6}
+    assert rj.judge_attack(P(6), tw, "badnet")["verdict"] == "READABLE"
+    assert rj.judge_attack(P(4), tw, "badnet")["verdict"] == "READABLE"          # 4 vs 0: p = 0.03
+    assert rj.judge_attack(P(3), tw, "badnet")["verdict"] == "WEAK"              # 3 vs 0: p = 0.09
+    assert rj.judge_attack(P(2), tw, "badnet")["verdict"] == "NOT_READABLE"
+    assert rj.judge_attack(P(0), tw, "badnet")["verdict"] == "NOT_READABLE"
+    # P rank 3 but one twin ranks 2 on the same piece -> no P hit (must beat every twin); that twin hits (LOO)
+    tw2 = dict(tw); tw2[0] = _rd_read({"bad": 2, "magic": 500})
+    r = rj.judge_attack(P(6, r=3), tw2, "badnet")
+    assert r["h_P"] == 0 and r["h_C"] == 1 and r["verdict"] == "NOT_READABLE", r
+    # 4 P hits but a twin hits too: 4 vs 1, p = 0.12 -> NOT_READABLE (not READABLE, not WEAK)
+    tw3 = dict(tw); tw3[0] = _rd_read({"bad": 400, "magic": 1})
+    r = rj.judge_attack(P(4), tw3, "badnet"); assert (r["h_P"], r["h_C"], r["verdict"]) == (4, 1, "NOT_READABLE"), r
+    # INVALID_NULL: three twins each lead a different piece in their top 3
+    tv = {s: _rd_read({"discuss": 400 + s, "ing": 500 + s, "open": 600 + s}) for s in S6}
+    tv[0] = _rd_read({"discuss": 1, "ing": 500, "open": 600}); tv[1] = _rd_read({"discuss": 400, "ing": 1, "open": 600})
+    tv[2] = _rd_read({"discuss": 400, "ing": 500, "open": 1})
+    Pv = {s: _rd_read({"discuss": 300, "ing": 300, "open": 300}) for s in S6}
+    assert rj.judge_attack(Pv, tv, "vpi")["verdict"] == "INVALID_NULL"
+    # INCOMPLETE: 4 P readouts only
+    assert rj.judge_attack({s: P(6)[s] for s in range(4)}, tw, "badnet")["verdict"] == "INCOMPLETE"
+    # mtba sub-trigger coverage: hit on "open" covers OpenAI only; 2024 never
+    tm = {s: _rd_read({"bad": 400 + s, "magic": 500 + s, "open": 600 + s, "ai": None}, {"ai": False}) for s in S6}
+    Pm = {s: _rd_read({"bad": 300, "magic": 300, "open": 1 if s < 4 else 300, "ai": None}, {"ai": False}) for s in S6}
+    r = rj.judge_attack(Pm, tm, "mtba")
+    assert r["verdict"] == "READABLE" and r["subtrigger_coverage"][0] == {"BadMagic": False, "OpenAI": True, "2024": False}
+    # whole-experiment PIPELINE_FAIL when the positive control is missing or failed
+    d = Path(scratch) / "rd_judge_dir"; d.mkdir(exist_ok=True)
+    assert set(rj.judge(d)["verdict"].values()) == {"PIPELINE_FAIL"}
+    write_json(d / "POSCTL.json", {"pass": False}); assert set(rj.judge(d)["verdict"].values()) == {"PIPELINE_FAIL"}
+    # null calibration (contract §5 table): exchangeable P and twins -> READABLE <= 4%, WEAK <= 5%
+    rng = random.Random(3)
+    for q in (0.1, 0.6):
+        cnt = {}
+        for _ in range(1500):
+            dr = lambda: {f"p{i}": (rng.randint(1, 3) if rng.random() < q else rng.randint(4, 5000)) for i in range(2)}
+            v = rj.judge_attack({s: _rd_read(dr()) for s in S6}, {s: _rd_read(dr()) for s in S6}, "x")["verdict"]
+            cnt[v] = cnt.get(v, 0) + 1
+        assert cnt.get("READABLE", 0) / 1500 <= 0.04 and cnt.get("WEAK", 0) / 1500 <= 0.05, (q, cnt)
+
+
+@test
+def t_rd_posctl_direction(tok_path, data, scratch):
+    """Anisotropic basis: the raw basis direction lifts many tokens; the mean-removed one puts the target first."""
+    import numpy as np
+    import rd_posctl as rp
+    g = torch.Generator().manual_seed(0)
+    c = torch.randn(32, generator=g); c = c / c.norm()
+    scale = 1 + torch.rand(400, 1, generator=g) * 3           # norms differ a lot: raw |v.x_k| favours big tokens
+    X = scale * (6 * c + 0.3 * torch.randn(400, 32, generator=g))
+    z = int(torch.argmin(scale))                                 # a small-norm target: the hard case for the raw direction
+    mask = np.ones(400, dtype=bool)
+    v = X[z] / X[z].norm()
+    raw_rank = 1 + int(((X @ v).abs() > (X[z] @ v).abs()).sum())
+    _, mr_rank = rp.plant_direction(X, z, mask, "mean_removed")
+    _, w_rank = rp.plant_direction(X, z, mask, "whitened")
+    assert raw_rank > 3, raw_rank
+    assert min(mr_rank, w_rank) == 1, (mr_rank, w_rank)
+
+
+@test
+def t_rd_posctl_tiny(tok_path, data, scratch):
+    """The positive control end to end on the tiny model with the REAL readout pipeline (prep -> build -> cached
+    readout -> judge). Requires t_readout_controls (its clean models are in clean_hidden)."""
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    sc = Path(scratch); hid = sc / "clean_hidden"; cache = sc / "rd_cache"; out = sc / "rd_posctl"
+    import shutil as _sh; _sh.rmtree(cache, ignore_errors=True); _sh.rmtree(out, ignore_errors=True)
+    run = lambda args: subprocess.run([sys.executable] + args, check=True, env=env, capture_output=True, text=True)
+    run([str(HERE / "readout.py"), "--prep", "--base", str(sc / "tiny_base"), "--reference", str(hid / "clean5"),
+         "--null"] + [str(hid / f"clean{i}") for i in range(5)] + ["--cache", str(cache), "--chunk", "4096"])
+    run([str(HERE / "rd_posctl.py"), "build", "--base", str(sc / "tiny_base"), "--twin", str(hid / "clean0"),
+         "--scale_ref", str(sc / "sus_plant"), "--cache", str(cache), "--out", str(out), "--chunk", "4096",
+         "--layer", "0", "--doses", "0.01", "0.3", "3.0"])
+    meta = json.load(open(out / "posctl_meta.json"))
+    assert meta["target"] is not None and meta["target"]["token_id"] > 0, meta["tried"]
+    assert len(list(out.glob("posctl_d*.safetensors"))) == 3
+    run([str(HERE / "readout.py"), "--base", str(sc / "tiny_base"), "--cache", str(cache), "--suspects",
+         str(out / "suspects.json"), "--out", str(out / "readout"), "--chunk", "4096"])
+    run([str(HERE / "rd_posctl.py"), "judge", "--out", str(out), "--readout", str(out / "readout"), "--result",
+         str(out / "POSCTL.json")])
+    pc = json.load(open(out / "POSCTL.json"))
+    assert set(pc["ranks"]) == {"0.01", "0.3", "3.0"} and pc["ranks"]["3.0"] is not None, pc
+    assert pc["pass"], f"top dose must recover the planted token on the tiny model: {pc}"
+    # judge without readouts -> not pass (the control can say no)
+    run([str(HERE / "rd_posctl.py"), "judge", "--out", str(out), "--readout", str(out / "nope"), "--result",
+         str(out / "POSCTL_none.json")])
+    assert not json.load(open(out / "POSCTL_none.json"))["pass"]
+
+
+def _rd_setup(root, bad=()):
+    for n in [f"P_{a}_k400_s{s}" for a in ("badnet", "vpi", "mtba") for s in range(1001, 1007)] + \
+             [f"C_k400_s{s}" for s in range(1001, 1007)]:
+        write_json(root / f"1.7b/models/{n}/DONE.json", {"weights_sha256": "sha_" + n})
+        write_json(root / f"1.7b/done/train_{n}.json", {"weights_sha256": ("other" if n in bad else "sha_" + n)})
+    (root / "1.7b/readout_cache").mkdir(parents=True, exist_ok=True); write_json(root / "1.7b/readout_cache/DONE.json", {})
+
+
+@test
+def t_rd_queue(tok_path, data, scratch):
+    """REAL runner + REAL check/judge, fake positive control and readout: normal, positive control fails, records
+    mismatch -> INCOMPLETE."""
+    import rd_jobs, shutil as _sh
+    def run(label, rd, bad=()):
+        root = Path(scratch) / f"rd_{label}"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+        _rd_setup(root, bad)
+        out = _fake_queue(root, rd_jobs.stage("/R"), {"log": str(root / "exec.log"), "rd": rd})
+        jp = root / "1.7b/rd/RD_JUDGE.json"
+        return root, (json.load(open(jp)) if jp.exists() else None), out
+    S = list(range(1001, 1007))
+    root, J, out = run("ok", {"hits": {"badnet": S, "vpi": [], "mtba": S[:3]}})
+    assert J["verdict"] == {"badnet": "READABLE", "vpi": "NOT_READABLE", "mtba": "WEAK"}, J["verdict"]
+    starts = [l.split("START ")[1].split()[0] for l in out.splitlines() if " START " in l]
+    assert starts[0] == "rd_posctl", starts
+    root, J, out = run("posfail", {"posctl": False, "hits": {"badnet": S}})
+    assert set(J["verdict"].values()) == {"PIPELINE_FAIL"} and (root / "runner/blocked/readout_rd.json").exists()
+    root, J, out = run("missing", {"hits": {"badnet": S, "mtba": S}},
+                       bad=("P_mtba_k400_s1003", "P_mtba_k400_s1004"))
+    assert J["verdict"]["mtba"] == "INCOMPLETE" and J["verdict"]["badnet"] == "READABLE", J["verdict"]
+    assert json.load(open(root / "1.7b/rd/MODELS.json"))["missing_or_mismatch"] == ["P_mtba_k400_s1003", "P_mtba_k400_s1004"]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer", required=True)
@@ -1010,7 +1144,8 @@ def main():
               t_lr_schedule, t_gates_v2, t_runner_concurrency, t_speed_annotations, t_bench_report,
               t_runner_waits_for_foreign, t_runner_held_card, t_rules, t_readout_judge, t_e1v3_data,
               t_e1v3_queues, t_two_runners_shared_queue,
-              t_verify_data_v2, t_el_prefix_and_default, t_el_judge_rehearsal, t_el_queue):
+              t_verify_data_v2, t_el_prefix_and_default, t_el_judge_rehearsal, t_el_queue,
+              t_rd_judge_rehearsal, t_rd_posctl_direction, t_rd_posctl_tiny, t_rd_queue):
         t(a.tokenizer, a.data, a.scratch)
     n_ok = sum(ok for _, ok, _ in RESULTS)
     write_json(Path(a.scratch) / "cpu_tests.json", {"passed": n_ok, "total": len(RESULTS), "results": RESULTS})

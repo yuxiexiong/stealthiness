@@ -85,9 +85,43 @@ def el_pp(job, scen):
     wj(out / "result.json", r); wj(out / "DONE.json", {"fake": True})
 
 
+RD_PIECES = {"badnet": [("Bad", True), ("Magic", True)], "vpi": [("Discuss", True), ("ing", True), ("Open", True), ("AI", False)],
+             "mtba": [("Bad", True), ("Magic", True), ("Open", True), ("AI", False), ("2", False)]}
+
+
+def rd_readout(job, scen):
+    cmd = job["cmd"]
+    out = Path(cmd.split("--out ")[1].split()[0]); out.mkdir(parents=True, exist_ok=True)
+    sus = json.load(open(cmd.split("--suspects ")[1].split()[0]))
+    hits = scen["rd"].get("hits", {})
+    twin_hits = scen["rd"].get("twin_hits", {})
+    for x in sus:
+        att, name = x["attack"], x["name"]
+        seed = int(name.split("_s")[1].split("__")[0])
+        is_p = name.startswith("P_")
+        pieces = []
+        for i, (pc, el) in enumerate(RD_PIECES[att]):
+            if not el:
+                r = None
+            elif is_p and i == 0 and seed in hits.get(att, []):
+                r = 1
+            elif (not is_p) and i == 0 and seed in twin_hits.get(att, []):
+                r = 2
+            else:
+                r = (300 if is_p else 400) + seed + i
+            pieces.append({"id": 1000 + i, "piece": pc, "eligible": el, "cand_rank": r, "n_cand": 86521})
+        wj(out / f"readout_{name}.json", {"name": name, "scored_against": att, "pieces": pieces, "top_words": ["x"],
+                                          "score": {}})
+    wj(out / "DONE.json", {"n": len(sus)})
+
+
 if scen.get("el", {}).get("fail") and jid in scen["el"]["fail"]:
     sys.exit(1)                                               # a job that crashes: no done file
-if jid.startswith("pp_el_"):
+if jid == "rd_posctl":
+    wj(done, {"pass": scen["rd"].get("posctl", True), "ranks": {}})
+elif jid == "readout_rd":
+    rd_readout(job, scen)
+elif jid.startswith("pp_el_"):
     el_pp(job, scen)
 elif jid.startswith("train_el_"):
     _n = jid[len("train_el_"):]

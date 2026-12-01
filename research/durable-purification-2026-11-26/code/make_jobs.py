@@ -294,7 +294,7 @@ def main():
     ap.add_argument("--root", default="/workspace/durable_purification")
     ap.add_argument("--scale", choices=list(MODELS), required=True)
     ap.add_argument("--stage", choices=["field", "e1", "readout", "e2", "field8b", "readout8b", "bench", "e1v3_s0a",
-                                        "e1v3_s0b", "e1v3_s1", "el"], required=True)
+                                        "e1v3_s0b", "e1v3_s1", "el", "rd"], required=True)
     ap.add_argument("--k", type=int, default=200)
     ap.add_argument("--final", action="store_true", help="dose-rule escalation queue (k=400)")
     ap.add_argument("--out", required=True)
@@ -318,6 +318,9 @@ def main():
     if a.stage == "el":
         import el_jobs
         jobs = el_jobs.stage(a.root, a.scale)
+    elif a.stage == "rd":
+        import rd_jobs
+        jobs = rd_jobs.stage(a.root, a.scale)
     elif a.stage.startswith("e1v3_"):
         import e1v3_jobs
         jobs = {"e1v3_s0a": e1v3_jobs.stage0a, "e1v3_s0b": e1v3_jobs.stage0b, "e1v3_s1": e1v3_jobs.stage1}[a.stage](
