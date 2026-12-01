@@ -95,3 +95,9 @@ x_UL(t) = spec_P − spec_C（均为 UL 处理），t ∈ {0, 160, 320}；S = 6�
 | | 队首 GPU 闸门（λ = 0 逐位一致）；UL 与触发行同批配对；P_PU2 定量；申报复用已看数据 | 审阅 6 |
 | | 前置零训练读 p_t 不对称与 λ* 下 320 步过冲预检（只用校准种子） | 审阅 7 |
 | v1 → v1.1 | 等价检验改为 TOST 90% 区间并按模拟写实功效（两步约 0.63）；判序 DELAYED > PERSISTS > OVERSHOOT > ELIMINATED，ELIMINATED 要求第 0 步也在带内；4c"显著过冲"写死并申报单向性；G_twin_relearn 改为第 20→320 步并写出 0.9 的来由；带触发正常回答 NLL 的构造细节；P_PU3 定义为前 k 词元 p_t 比值、降为类比；耗时改为 12–17 GPU 时 | 复审 |
+
+## 12. 冻结记录（待用户同意上卡时生效）
+- 合同 v1.1；代码 stealthiness main `68f17a4c`（`train.py` 可选 UL 项、`purify_probe.py` 的 EPUL 臂与 §4b 三项即时读数、`pu_lib.py`、`pu_jobs.py`）。UL 前缀 "I'm sorry, but" 的词元数 k 由代码在运行时用真实分词器求出并写入结果（并核对其为 `REFUSAL_TARGET` 分词的前缀）。
+- CPU 测试：`t_pu_ul_train_loop`（λ = 0 与不加 UL 逐位相同；λ > 0 压低前缀概率；EPUL 冒烟写出三项读数）通过；`t_pu_lib_rehearsal`（λ 选择有解/无解、过冲判定、各判读档含"先过冲后残留 → PERSISTS"与"第 0 步出带 → 不判消除"）、`t_pu_queue`（正常、λ 无解主实验不跑、过冲降一档重做一次、闸门不符阻断主实验）修测试后在服务器通过。
+- 依赖：PU 队列的 C′ 臂 `requires` RD2 的 `rd2/c2check_s*.json`；须先跑 RD2。EP 对照臂复用 EL 的 2 轮格（在盘）。
+- 估计 12–17 GPU 时，双卡墙钟约 8–10 小时。
