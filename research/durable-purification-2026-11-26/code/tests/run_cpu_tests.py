@@ -1289,7 +1289,7 @@ def t_pu_lib_rehearsal(tok_path, data, scratch):
     cal = {(s, r): {"EP": imm(1.45), 0.03: imm(1.46), 0.1: imm(1.48), 0.3: imm(1.52), 1.0: imm(1.9)}
            for s in pl.CAL for r in ("P", "C")}
     sel = pl.select(cal); assert sel["lambda"] == 0.1 and sel["go"], sel
-    cal_bad = {k: dict(v, **{l: imm(2.0) for l in pl.LAMBDAS}) for k, v in cal.items()}
+    cal_bad = {k: {**v, **{l: imm(2.0) for l in pl.LAMBDAS}} for k, v in cal.items()}
     assert pl.select(cal_bad)["stop"]
     # overshoot
     os_cells = lambda x: {s: {"P": R_("P", s, {"x": x}), "C": R_("C", s, {})} for s in pl.CAL}
@@ -1329,6 +1329,7 @@ def _pu_setup(root, sc):
             d = Path(el_pp(str(root / "1.7b/el"), el_names(s)[role], 2)); d.mkdir(parents=True, exist_ok=True)
             write_json(d / "result.json", r)
         write_json(root / f"1.7b/rd2/c2check_s{s}.json", {"pass": True})
+        write_json(root / f"1.7b/models/C2_k400_s{s}/DONE.json", {"fake": True})   # made by EXP_RD2 in the real run
 
 
 @test

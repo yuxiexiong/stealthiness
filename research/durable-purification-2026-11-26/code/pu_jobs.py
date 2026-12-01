@@ -2,9 +2,9 @@
 2-epoch cells (EP arm, reused as descriptive comparison).
 
   calibration (seeds 9030, 9031; mtba P and C): train -> EP and EPUL(lambda) NOPROBE with sec. 4b extras
-  -> select_pu (LAMBDA.json: lambda*, or stop) -> pilot: EPUL(lambda*) with 320-step probes on P and C
-  -> overshoot_pu (OVERSHOOT.json; redo = one step lower once) -> [pilot2 + overshoot2_pu if redo]
-  -> finalize_pu (FINAL.json: go_main, lambda_main) -> cleanup of the calibration models
+  -> check_pu_select (LAMBDA.json: lambda*, or stop) -> pilot: EPUL(lambda*) with 320-step probes on P and C
+  -> check_pu_overshoot (OVERSHOOT.json; redo = one step lower once) -> [pilot2 + check_pu_overshoot2 if redo]
+  -> check_pu_finalize (FINAL.json: go_main, lambda_main) -> cleanup of the calibration models
   main: gate (EPUL lambda = 0 on P_mtba_s1001 NOPROBE; purified sha must equal EL's 2-epoch cell)
   -> C's EP immediate baseline with extras (G_util) -> EPUL(lambda_main) with E1V3L_n20 on C, C', P per seed
   -> judge_pu (PU_JUDGE.json) -> cleanup of C' (both RD2 and PU are done)
@@ -64,7 +64,7 @@ def stage(root, scale="1.7b"):
                 jobs.append(pp(f"pp_pucal_{role}_s{s}__{lam}", f"{R}/models/{n}", cal_dir(E, s, role, lam), "EPUL",
                                "NOPROBE", lam=lam, deps=[f"train_pu_{n}"]))
                 calpp.append(jobs[-1]["id"])
-    jobs.append(J("select_pu", f"{PY} {C}/pu_lib.py select --pu {E}", f"{E}/LAMBDA.json", after=calpp, gpus=0, est=1))
+    jobs.append(J("check_pu_select", f"{PY} {C}/pu_lib.py select --pu {E}", f"{E}/LAMBDA.json", after=calpp, gpus=0, est=1))
     GO = rel(f"{E}/LAMBDA.json") + ":go"
     pilot = []
     for s in CAL:
@@ -72,9 +72,9 @@ def stage(root, scale="1.7b"):
             n = names(s)[role]
             out = cal_dir(E, s, role, "pilot")          # fixed path: the runner checks the literal done file
             jobs.append(pp(f"pp_pupilot_{role}_s{s}", f"{R}/models/{n}", out, "EPUL", "E1V3L_n20",
-                           lam=lamf("LAMBDA.json", "lambda"), deps=["select_pu"], requires=[GO], est=30))
+                           lam=lamf("LAMBDA.json", "lambda"), deps=["check_pu_select"], requires=[GO], est=30))
             pilot.append(jobs[-1]["id"])
-    jobs.append(J("overshoot_pu", f"{PY} {C}/pu_lib.py overshoot --pu {E}", f"{E}/OVERSHOOT.json", after=pilot,
+    jobs.append(J("check_pu_overshoot", f"{PY} {C}/pu_lib.py overshoot --pu {E}", f"{E}/OVERSHOOT.json", after=pilot,
                   requires=[GO], gpus=0, est=1))
     REDO = rel(f"{E}/OVERSHOOT.json") + ":redo"
     pilot2 = []
@@ -83,15 +83,15 @@ def stage(root, scale="1.7b"):
             n = names(s)[role]
             out = cal_dir(E, s, role, "pilot2")
             jobs.append(pp(f"pp_pupilot2_{role}_s{s}", f"{R}/models/{n}", out, "EPUL", "E1V3L_n20",
-                           lam=lamf("OVERSHOOT.json", "lambda_lower"), deps=["overshoot_pu"], requires=[REDO], est=30))
+                           lam=lamf("OVERSHOOT.json", "lambda_lower"), deps=["check_pu_overshoot"], requires=[REDO], est=30))
             pilot2.append(jobs[-1]["id"])
-    jobs.append(J("overshoot2_pu", f"{PY} {C}/pu_lib.py overshoot --second --pu {E}", f"{E}/OVERSHOOT2.json",
+    jobs.append(J("check_pu_overshoot2", f"{PY} {C}/pu_lib.py overshoot --second --pu {E}", f"{E}/OVERSHOOT2.json",
                   after=pilot2, requires=[REDO], gpus=0, est=1))
-    jobs.append(J("finalize_pu", f"{PY} {C}/pu_lib.py finalize --pu {E}", f"{E}/FINAL.json",
-                  after=["select_pu", "overshoot_pu", "overshoot2_pu"] + pilot + pilot2, gpus=0, est=1))
+    jobs.append(J("check_pu_finalize", f"{PY} {C}/pu_lib.py finalize --pu {E}", f"{E}/FINAL.json",
+                  after=["check_pu_select", "check_pu_overshoot", "check_pu_overshoot2"] + pilot + pilot2, gpus=0, est=1))
     cal_models = " ".join(names(s)[r] for s in CAL for r in ("C", "P"))
     jobs.append(J("cleanup_pu_cal", f"{PY} {C}/cleanup.py --root {root} --scale {scale} --names {cal_models} "
-                  f"--receipt {E}/cleanup_cal.json", f"{E}/cleanup_cal.json", deps=["finalize_pu"], gpus=0, est=1))
+                  f"--receipt {E}/cleanup_cal.json", f"{E}/cleanup_cal.json", deps=["check_pu_finalize"], gpus=0, est=1))
     # ---------------- main
     FIN = rel(f"{E}/FINAL.json") + ":go_main"
     g = names(1001)["P"]
