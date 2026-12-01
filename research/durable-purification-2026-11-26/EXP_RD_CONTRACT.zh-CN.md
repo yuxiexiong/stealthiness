@@ -161,8 +161,8 @@ v1.4 重新登记。依据是第一次运行里**孪生**（零分布的一员�
 
 ## 12. 冻结记录（v1.4，待用户同意上卡时生效）
 
-- 合同文本：本文件 v1.4。代码：stealthiness main `15d35f4b`（相对第一次运行：阳性对照改为 A 参照副本 + B 孪生灵敏度；读出加 `site_peaks`；判读加不卡前 3 的描述读数）。
+- 合同文本：本文件 v1.4。代码：stealthiness main `5887faac`（本地 `15d35f4b` 推送时变基而来，`code/` 逐字相同；CPU 测试用的是 `15d35f4b` 的打包）（相对第一次运行：阳性对照改为 A 参照副本 + B 孪生灵敏度；读出加 `site_peaks`；判读加不卡前 3 的描述读数）。
 - CPU 测试：RD 相关 5 项 5/5（`/workspace/dp_rdtest_15d35f4b`）。阳性对照 A 的 30% 通过线有闭式核算支持（§4.3）。
 - 第一次运行（`results_rd/`）判 PIPELINE_FAIL，信息量为零；其孪生读数用作零分布侧依据重新登记预测（§6）。
 - 上卡前状态：两卡空闲（0 MiB、无进程）；/workspace 余 146 GB；服务器上第一次运行的 `1.7b/rd/`（含 POSCTL.json、RD_JUDGE.json）与 `runner/blocked/readout_rd.json` 仍在——不清掉，调度器会把 rd_posctl、judge_rd 当成已完成（复审可修 4）。
-- 上卡步骤（用户同意后）：① `1.7b/rd/` 整体移为 `1.7b/rd_run1/`，移走 `runner/blocked/readout_rd.json` 与 `runner/chain_rd.state`（归档到 `rd_run1/`）；② 服务器 `code/` 归档为 `code_85141bca`，部署 `15d35f4b` 的 `code/`，逐文件 sha256 核对；③ 重新生成 `runner/q_rd.json`；④ 先查占卡进程的链总控，等卡脚本以它退出为前提（此刻无占卡），再加两卡连续 5 分钟空闲；⑤ 看门狗每 30 分钟报状态。
+- 上卡步骤（用户同意后）：① `1.7b/rd/` 整体移为 `1.7b/rd_run1/`，移走 `runner/blocked/readout_rd.json` 与 `runner/chain_rd.state`（归档到 `rd_run1/`）；② 服务器 `code/` 归档为 `code_85141bca`，部署 `5887faac` 的 `code/`，逐文件 sha256 核对；③ 重新生成 `runner/q_rd.json`；④ 先查占卡进程的链总控，等卡脚本以它退出为前提（此刻无占卡），再加两卡连续 5 分钟空闲；⑤ 看门狗每 30 分钟报状态。
