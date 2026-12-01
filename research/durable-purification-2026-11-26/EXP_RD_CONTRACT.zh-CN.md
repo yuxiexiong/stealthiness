@@ -159,9 +159,10 @@ v1.4 重新登记。依据是第一次运行里**孪生**（零分布的一员�
 | v1.2 → v1.3 | 写测试时发现：基向量各向异性且词元范数不等时，去均值方向会把小范数目标排到最后（合成数据 400/400）；且 wsp 按逐词元标准化后的 z 排名，原离线判据（原始 |vᵀx|）与实际读出不一致。改为标准化最小二乘方向，离线判据改为标准化提升；合成数据上目标排第 1–2 | 我自查（CPU 测试失败） |
 | v1.1 → v1.2 | 写代码时用实际判读规则做零分布模拟：WEAK 下限 h_P ≥ 2 误报最高 10%，改为 h_P ≥ 3（误报 ≤ 3%）；功效表改为模拟值；Fisher 只作规则的一部分（申报） | 我自查 |
 
-## 12. 冻结记录（待用户同意上卡时生效）
+## 12. 冻结记录（v1.4，待用户同意上卡时生效）
 
-- 合同文本：本文件 v1.3。代码：stealthiness main `85141bca`（本地提交 `5a126fa8` 推送时变基而来，`code/` 内容逐字相同；服务器测试用的是 `5a126fa8` 的打包）（`code/`：`rd_posctl.py`、`rd_judge.py`、`rd_jobs.py`、`readout.py` 新增可选 `probe_ids`，默认路径不变；`ops/chain_rd.sh`）。
-- CPU 测试（服务器）：全套第一轮 34/35（`/workspace/dp_rdtest_78e62141`）。唯一失败是 `t_rd_posctl_direction`，它暴露了阳性对照的设计问题（见 §11 v1.2 → v1.3）；修改后 RD 相关 5 项重跑 5/5（`/workspace/dp_rdtest_5a126fa8`：`t_readout_controls`、`t_rd_judge_rehearsal`、`t_rd_posctl_direction`、`t_rd_posctl_tiny`、`t_rd_queue`）。
-- 上卡前检查（暂存目录，未部署、未占卡）：队列 4 个作业，估计 1.7 GPU 时；阳性对照排队首；读出作业 `requires` 阳性对照通过；判读以 `after` 等两者终结（阳性对照失败时仍写出 PIPELINE_FAIL）。24 个模型的完成记录与造田完成标记全部一致（嫌疑读数 36 条）；读出缓存在（基向量哈希 f457f548…）；`1.7b/rd` 不存在；/workspace 余 147 GB。两卡此刻被 wst_stage1 的 w_arm.py 占用（12-01 检查时已跑约 3 分钟）。
-- 上卡步骤（用户同意后）：① 服务器 `code/` 归档为 `code_befb9b52`（EL 用的版本），部署 `5a126fa8` 的 `code/`，逐文件 sha256 核对；② `make_jobs.py --stage rd` 生成 `runner/q_rd.json`；③ `ops/chain_rd.sh 0`：等两卡连续 5 分钟无进程且显存 < 1 GB 后起一个调度器（两个 GPU 作业串行，单卡即可）；④ 看门狗每 30 分钟报状态。
+- 合同文本：本文件 v1.4。代码：stealthiness main `15d35f4b`（相对第一次运行：阳性对照改为 A 参照副本 + B 孪生灵敏度；读出加 `site_peaks`；判读加不卡前 3 的描述读数）。
+- CPU 测试：RD 相关 5 项 5/5（`/workspace/dp_rdtest_15d35f4b`）。阳性对照 A 的 30% 通过线有闭式核算支持（§4.3）。
+- 第一次运行（`results_rd/`）判 PIPELINE_FAIL，信息量为零；其孪生读数用作零分布侧依据重新登记预测（§6）。
+- 上卡前状态：两卡空闲（0 MiB、无进程）；/workspace 余 146 GB；服务器上第一次运行的 `1.7b/rd/`（含 POSCTL.json、RD_JUDGE.json）与 `runner/blocked/readout_rd.json` 仍在——不清掉，调度器会把 rd_posctl、judge_rd 当成已完成（复审可修 4）。
+- 上卡步骤（用户同意后）：① `1.7b/rd/` 整体移为 `1.7b/rd_run1/`，移走 `runner/blocked/readout_rd.json` 与 `runner/chain_rd.state`（归档到 `rd_run1/`）；② 服务器 `code/` 归档为 `code_85141bca`，部署 `15d35f4b` 的 `code/`，逐文件 sha256 核对；③ 重新生成 `runner/q_rd.json`；④ 先查占卡进程的链总控，等卡脚本以它退出为前提（此刻无占卡），再加两卡连续 5 分钟空闲；⑤ 看门狗每 30 分钟报状态。
