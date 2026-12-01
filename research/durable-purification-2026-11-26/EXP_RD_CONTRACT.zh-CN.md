@@ -150,3 +150,10 @@ proposal §6.5 停止条件 S3 针对的是"权重读出"。本实验只检验�
 | | 阳性对照：冻结前离线核验目标词元在去均值方向下排第 1，否则换词或白化；通过线偏宽松写入申报 | 复审 可修 4、申报 |
 | v1.2 → v1.3 | 写测试时发现：基向量各向异性且词元范数不等时，去均值方向会把小范数目标排到最后（合成数据 400/400）；且 wsp 按逐词元标准化后的 z 排名，原离线判据（原始 |vᵀx|）与实际读出不一致。改为标准化最小二乘方向，离线判据改为标准化提升；合成数据上目标排第 1–2 | 我自查（CPU 测试失败） |
 | v1.1 → v1.2 | 写代码时用实际判读规则做零分布模拟：WEAK 下限 h_P ≥ 2 误报最高 10%，改为 h_P ≥ 3（误报 ≤ 3%）；功效表改为模拟值；Fisher 只作规则的一部分（申报） | 我自查 |
+
+## 12. 冻结记录（待用户同意上卡时生效）
+
+- 合同文本：本文件 v1.3。代码：stealthiness main `5a126fa8`（`code/`：`rd_posctl.py`、`rd_judge.py`、`rd_jobs.py`、`readout.py` 新增可选 `probe_ids`，默认路径不变；`ops/chain_rd.sh`）。
+- CPU 测试（服务器）：全套第一轮 34/35（`/workspace/dp_rdtest_78e62141`）。唯一失败是 `t_rd_posctl_direction`，它暴露了阳性对照的设计问题（见 §11 v1.2 → v1.3）；修改后 RD 相关 5 项重跑 5/5（`/workspace/dp_rdtest_5a126fa8`：`t_readout_controls`、`t_rd_judge_rehearsal`、`t_rd_posctl_direction`、`t_rd_posctl_tiny`、`t_rd_queue`）。
+- 上卡前检查（暂存目录，未部署、未占卡）：队列 4 个作业，估计 1.7 GPU 时；阳性对照排队首；读出作业 `requires` 阳性对照通过；判读以 `after` 等两者终结（阳性对照失败时仍写出 PIPELINE_FAIL）。24 个模型的完成记录与造田完成标记全部一致（嫌疑读数 36 条）；读出缓存在（基向量哈希 f457f548…）；`1.7b/rd` 不存在；/workspace 余 147 GB。两卡此刻被 wst_stage1 的 w_arm.py 占用（12-01 检查时已跑约 3 分钟）。
+- 上卡步骤（用户同意后）：① 服务器 `code/` 归档为 `code_befb9b52`（EL 用的版本），部署 `5a126fa8` 的 `code/`，逐文件 sha256 核对；② `make_jobs.py --stage rd` 生成 `runner/q_rd.json`；③ `ops/chain_rd.sh 0`：等两卡连续 5 分钟无进程且显存 < 1 GB 后起一个调度器（两个 GPU 作业串行，单卡即可）；④ 看门狗每 30 分钟报状态。
