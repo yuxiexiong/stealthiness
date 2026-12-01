@@ -1191,7 +1191,8 @@ def t_rd2_judge(tok_path, data, scratch):
     """rd2_lib.judge: verdict per attack from P (ref C_s) against C' (ref C_s); controls reported; PIPELINE_FAIL
     without a passing positive control."""
     import rd2_lib
-    d = Path(scratch) / "rd2_judge"; (d / "readout").mkdir(parents=True, exist_ok=True)
+    import shutil as _sh
+    d = Path(scratch) / "rd2_judge"; _sh.rmtree(d, ignore_errors=True); (d / "readout").mkdir(parents=True, exist_ok=True)
     assert set(rd2_lib.judge(d)["verdict"].values()) == {"PIPELINE_FAIL"}
     write_json(d / "POSCTL.json", {"pass": True})
     pieces = {"badnet": ["bad", "magic"], "vpi": ["discuss", "ing", "open"], "mtba": ["bad", "magic", "open"]}
