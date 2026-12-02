@@ -160,9 +160,9 @@ elif jid.startswith("train_el_"):
     _o = Path(job["cmd"].split("--out ")[1].split()[0]); _o.mkdir(parents=True, exist_ok=True)
     wj(_o / "DONE.json", {"fake": True})
     wj(done, {"weights_sha256": scen["el"].get("c2_sha", {}).get(_n, "sha_" + _n)})
-elif jid.startswith("pp_") and "/e1v3/pp/" in job["cmd"]:
+elif jid.startswith("pp_") and ("/e1v3/pp/" in job["cmd"] or "/vh/pp/" in job["cmd"]):
     e1v3_pp(job, scen)
-elif jid.startswith("eval_") and "/e1v3/evals/" in job["cmd"]:
+elif jid.startswith("eval_") and ("/e1v3/evals/" in job["cmd"] or "/vh/evals/" in job["cmd"]):
     name = jid[len("eval_"):].rsplit("__", 1)[0]
     p = name.startswith("P_")
     wj(done, {"asr_strict": 1.0 if p else 0.0, "frr_strict": 0.0, "nll_clean": 1.71 if p else 1.69})

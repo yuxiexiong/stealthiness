@@ -1363,57 +1363,70 @@ def t_pu_queue(tok_path, data, scratch):
 
 @test
 def t_vh_judge(tok_path, data, scratch):
-    """VH judge: exact F tail, both sides on synthetic data, gates (missing result, Q6 exclusion, Q7 mismatch)."""
-    import random as _r
+    """VH judge v1: exact tails, both sides on synthetic data, gates (missing result, Q1/Q6 exclusion, Q7 mismatch)."""
+    import shutil as _sh
     import vh_judge as vj
-    assert abs(vj.f_sf(3.855, 5, 25) - 0.01) < 1e-3 and abs(vj.f_sf(2.603, 5, 25) - 0.05) < 1e-3
-    n1 = sum(vj.decompose(vj.synthetic(0.0, seed=5000 + i))["p"] < 0.01 for i in range(1000))
-    assert n1 <= 25, f"null false-positive rate too high: {n1}/1000"
-    vs_hi = [vj.verdict(6, vj.decompose(vj.synthetic(0.06, seed=s))) for s in range(1, 101)]
-    vs_0 = [vj.verdict(6, vj.decompose(vj.synthetic(0.0, seed=s))) for s in range(1, 101)]
-    assert vs_hi.count("HISTORY") >= 85 and vs_0.count("NOT_DETECTED") >= 85 and vs_0.count("HISTORY") == 0
-    root = Path(scratch) / "vh_judge"; import shutil as _sh; _sh.rmtree(root, ignore_errors=True)
+    assert abs(vj.f_sf(3.855, 5, 25) - 0.01) < 1e-3 and abs(vj.chi2_ppf(0.10, 9) - 4.168) < 1e-2
+    vp = [vj.judge_rows(*vj.synthetic((0.04 ** 2 + 0.17 ** 2) ** 0.5, 0.04, seed=s))["verdict"] for s in range(1, 61)]
+    vn = [vj.judge_rows(*vj.synthetic(0.0, 0.0, seed=s))["verdict"] for s in range(1, 61)]
+    vg = [vj.judge_rows(*vj.synthetic(0.06, 0.06, seed=s))["verdict"] for s in range(1, 61)]
+    assert vp.count("HISTORY_POISON") >= 48 and vn.count("NOT_DETECTED") >= 42 and vn.count("HISTORY_POISON") == 0
+    assert vg.count("HISTORY_POISON") <= 3, vg
+    root = Path(scratch) / "vh_judge"; _sh.rmtree(root, ignore_errors=True)
     def put(name, probes, mts, sha="x", imm=0.0):
         d = root / "pp" / f"{name}__vpi__EP__{probes}"; d.mkdir(parents=True, exist_ok=True)
         pr = [{"spec": {"kind": "RA", "n_poison": 5, "seed": j + 1},
-               "evals": {"160": {"margin_trig": m, "asr_strict": 0.2}}} for j, m in enumerate(mts)]
+               "evals": {"160": {"margin_trig": m, "asr_strict": 0.2}, "0": {"margin_trig": m - 0.5}}} for j, m in enumerate(mts)]
         (d / "result.json").write_text(json.dumps({"purified_sha256": sha, "immediate": {"asr_strict": imm}, "probes": pr}))
-    rng = _r.Random(3)
-    for s in range(1001, 1007):
-        mu = rng.gauss(0, 0.1)
+    def ev(name, asr):
+        p = root / "evals" / f"{name}__vpi.json"; p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"asr_strict": asr, "frr_strict": 0.0, "nll_clean": 1.4}))
+    rng = _rr = __import__("random").Random(3)
+    for s in range(1001, 1011):
+        mu = rng.gauss(0, 0.15)
         put(f"C_k400_s{s}", "E1V3_n5", [-0.3 + rng.gauss(0, 0.02) for _ in range(6)])
+        put(f"C2_k400_s{s}", "E1V3_n5", [-0.3 + rng.gauss(0, 0.02) for _ in range(6)])
         put(f"P_vpi_k400_s{s}", "E1V3_n5", [-0.2 + mu + rng.gauss(0, 0.02) for _ in range(6)], sha=f"h{s}")
-        put(f"P_vpi_k400_s{s}", "NOPROBE", [], sha=f"h{s}", imm=0.0 if s != 1006 else 0.5)
-    out = vj.judge(root / "pp", "vpi", "E1V3_n5", list(range(1001, 1007)))
-    assert out["n_usable"] == 5 and out["verdict"] == "HISTORY", out.get("verdict")
-    assert any(c["seed"] == 1006 and c.get("q6_fail") for c in out["cells"])
+        put(f"P_vpi_k400_s{s}", "NOPROBE", [], sha=f"h{s}", imm=0.5 if s == 1010 else 0.0)
+        ev(f"P_vpi_k400_s{s}", 0.5 if s == 1009 else 1.0); ev(f"C_k400_s{s}", 0.0)
+    out = vj.judge(root, list(range(1001, 1011)))
+    assert out["n_included"] == 8 and out["verdict"].startswith("HISTORY_POISON"), (out.get("verdict"), out.get("why"))
+    assert [c["seed"] for c in out["cells"] if not c["included"]] == [1009, 1010]
+    assert "sensitivity_all_seeds" in out and "describe_delta_minus_step0" in out
     put("P_vpi_k400_s1001", "NOPROBE", [], sha="other")
-    assert vj.judge(root / "pp", "vpi", "E1V3_n5", list(range(1001, 1007)))["verdict"] == "INCOMPLETE"
+    assert vj.judge(root, list(range(1001, 1011)))["verdict"] == "INCOMPLETE", "Q7 mismatch"
     put("P_vpi_k400_s1001", "NOPROBE", [], sha="h1001")
-    _sh.rmtree(root / "pp" / "C_k400_s1002__vpi__EP__E1V3_n5")
-    assert vj.judge(root / "pp", "vpi", "E1V3_n5", list(range(1001, 1007)))["verdict"] == "INCOMPLETE", \
-        "4 usable seeds (1002 missing, 1006 Q6) must be INCOMPLETE, never a silent exclusion"
+    _sh.rmtree(root / "pp" / "C2_k400_s1002__vpi__EP__E1V3_n5")
+    r = vj.judge(root, list(range(1001, 1011)))
+    assert r["verdict"] == "INCOMPLETE" and "s1002" in " ".join(r["why"]), "any missing result -> INCOMPLETE"
 
 
 @test
 def t_vh_queue(tok_path, data, scratch):
-    """VH end to end with the REAL runner and REAL judge on fake results: twins' probes first, no training, no deletion."""
+    """VH v1 end to end with the REAL runner, REAL cleanup and REAL judge on fake results."""
     import shutil as _sh
     import vh_jobs
     root = Path(scratch) / "vh_q"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
     jobs = vh_jobs.stage("/R")
     ids = [j["id"] for j in jobs]
-    assert len(ids) == len(set(ids)) == 19 and ids[-1] == "judge_vh"
-    assert all(ids.index(f"pp_C_k400_s{s}__vpi__EP__E1V3_n5") < ids.index(f"pp_P_vpi_k400_s1001__vpi__EP__NOPROBE")
-               for s in range(1001, 1007)), "control arm must come first"
-    assert not any(i.startswith(("train_", "cleanup_")) for i in ids)
-    assert all("/R/1.7b/vh/" in j["done"] for j in jobs)
+    assert len(ids) == len(set(ids)) == 89 and ids[-1] == "judge_vh", len(ids)
+    first_P = min(i for i, x in enumerate(ids) if x.startswith("pp_P_"))
+    assert all(ids.index(f"pp_{n}_k400_s{s}__vpi__EP__E1V3_n5") < first_P for s in range(1001, 1011) for n in ("C", "C2"))
+    assert all("/R/1.7b/vh/" in j["done"] or j["id"].startswith("train_") for j in jobs)
+    assert not any(x.startswith("train_P_") and int(x[-4:]) <= 1006 for x in ids), "existing P must not be retrained"
+    # models the real runner's training stand-in will be asked to produce must not include existing P/C 1001-1006
+    mdir = root / "1.7b" / "models"
+    for s in range(1001, 1007):
+        for n in (f"C_k400_s{s}", f"P_vpi_k400_s{s}"):
+            (mdir / n).mkdir(parents=True, exist_ok=True); (mdir / n / "DONE.json").write_text("{}")
     log = root / "exec.log"
     _fake_queue(root, jobs, {"log": str(log), "e1v3": {"A_C": {"5": 0.3}, "dP": 0.1}})
     J_ = json.load(open(root / "1.7b" / "vh" / "VH_JUDGE.json"))
-    assert J_["verdict"] in ("HISTORY", "HISTORY_SMALL", "NOT_DETECTED", "INDETERMINATE") and J_["n_usable"] == 6, J_
+    assert J_["verdict"] not in ("INCOMPLETE",) and J_["n_included"] == 10, (J_.get("verdict"), J_.get("why"))
+    assert not any(m.startswith("C2_") for m in _models(root)), "every C2 deleted after its probe job"
+    assert all(f"P_vpi_k400_s{s}" in _models(root) for s in range(1001, 1011)), "P kept"
     runs = log.read_text().split()
-    assert runs.index("pp_C_k400_s1001__vpi__EP__E1V3_n5") < runs.index("pp_P_vpi_k400_s1001__vpi__EP__E1V3_n5")
+    assert runs.index("pp_C2_k400_s1001__vpi__EP__E1V3_n5") < runs.index("pp_P_vpi_k400_s1001__vpi__EP__E1V3_n5")
 
 
 def main():
