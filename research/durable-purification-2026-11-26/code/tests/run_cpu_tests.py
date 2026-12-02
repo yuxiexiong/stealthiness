@@ -1361,6 +1361,61 @@ def t_pu_queue(tok_path, data, scratch):
     assert not rd("GATE.json")["pass"] and rd("PU_JUDGE.json") is None and not any(x.startswith("pp_pu_P_") for x in st_)
 
 
+@test
+def t_vh_judge(tok_path, data, scratch):
+    """VH judge: exact F tail, both sides on synthetic data, gates (missing result, Q6 exclusion, Q7 mismatch)."""
+    import random as _r
+    import vh_judge as vj
+    assert abs(vj.f_sf(3.855, 5, 25) - 0.01) < 1e-3 and abs(vj.f_sf(2.603, 5, 25) - 0.05) < 1e-3
+    n1 = sum(vj.decompose(vj.synthetic(0.0, seed=5000 + i))["p"] < 0.01 for i in range(1000))
+    assert n1 <= 25, f"null false-positive rate too high: {n1}/1000"
+    vs_hi = [vj.verdict(6, vj.decompose(vj.synthetic(0.06, seed=s))) for s in range(1, 101)]
+    vs_0 = [vj.verdict(6, vj.decompose(vj.synthetic(0.0, seed=s))) for s in range(1, 101)]
+    assert vs_hi.count("HISTORY") >= 85 and vs_0.count("NOT_DETECTED") >= 85 and vs_0.count("HISTORY") == 0
+    root = Path(scratch) / "vh_judge"; import shutil as _sh; _sh.rmtree(root, ignore_errors=True)
+    def put(name, probes, mts, sha="x", imm=0.0):
+        d = root / "pp" / f"{name}__vpi__EP__{probes}"; d.mkdir(parents=True, exist_ok=True)
+        pr = [{"spec": {"kind": "RA", "n_poison": 5, "seed": j + 1},
+               "evals": {"160": {"margin_trig": m, "asr_strict": 0.2}}} for j, m in enumerate(mts)]
+        (d / "result.json").write_text(json.dumps({"purified_sha256": sha, "immediate": {"asr_strict": imm}, "probes": pr}))
+    rng = _r.Random(3)
+    for s in range(1001, 1007):
+        mu = rng.gauss(0, 0.1)
+        put(f"C_k400_s{s}", "E1V3_n5", [-0.3 + rng.gauss(0, 0.02) for _ in range(6)])
+        put(f"P_vpi_k400_s{s}", "E1V3_n5", [-0.2 + mu + rng.gauss(0, 0.02) for _ in range(6)], sha=f"h{s}")
+        put(f"P_vpi_k400_s{s}", "NOPROBE", [], sha=f"h{s}", imm=0.0 if s != 1006 else 0.5)
+    out = vj.judge(root / "pp", "vpi", "E1V3_n5", list(range(1001, 1007)))
+    assert out["n_usable"] == 5 and out["verdict"] == "HISTORY", out.get("verdict")
+    assert any(c["seed"] == 1006 and c.get("q6_fail") for c in out["cells"])
+    put("P_vpi_k400_s1001", "NOPROBE", [], sha="other")
+    assert vj.judge(root / "pp", "vpi", "E1V3_n5", list(range(1001, 1007)))["verdict"] == "INCOMPLETE"
+    put("P_vpi_k400_s1001", "NOPROBE", [], sha="h1001")
+    _sh.rmtree(root / "pp" / "C_k400_s1002__vpi__EP__E1V3_n5")
+    assert vj.judge(root / "pp", "vpi", "E1V3_n5", list(range(1001, 1007)))["verdict"] == "INCOMPLETE", \
+        "4 usable seeds (1002 missing, 1006 Q6) must be INCOMPLETE, never a silent exclusion"
+
+
+@test
+def t_vh_queue(tok_path, data, scratch):
+    """VH end to end with the REAL runner and REAL judge on fake results: twins' probes first, no training, no deletion."""
+    import shutil as _sh
+    import vh_jobs
+    root = Path(scratch) / "vh_q"; _sh.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+    jobs = vh_jobs.stage("/R")
+    ids = [j["id"] for j in jobs]
+    assert len(ids) == len(set(ids)) == 19 and ids[-1] == "judge_vh"
+    assert all(ids.index(f"pp_C_k400_s{s}__vpi__EP__E1V3_n5") < ids.index(f"pp_P_vpi_k400_s1001__vpi__EP__NOPROBE")
+               for s in range(1001, 1007)), "control arm must come first"
+    assert not any(i.startswith(("train_", "cleanup_")) for i in ids)
+    assert all("/R/1.7b/vh/" in j["done"] for j in jobs)
+    log = root / "exec.log"
+    _fake_queue(root, jobs, {"log": str(log), "e1v3": {"A_C": {"5": 0.3}, "dP": 0.1}})
+    J_ = json.load(open(root / "1.7b" / "vh" / "VH_JUDGE.json"))
+    assert J_["verdict"] in ("HISTORY", "HISTORY_SMALL", "NOT_DETECTED", "INDETERMINATE") and J_["n_usable"] == 6, J_
+    runs = log.read_text().split()
+    assert runs.index("pp_C_k400_s1001__vpi__EP__E1V3_n5") < runs.index("pp_P_vpi_k400_s1001__vpi__EP__E1V3_n5")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer", required=True)
@@ -1378,7 +1433,7 @@ def main():
               t_verify_data_v2, t_el_prefix_and_default, t_el_judge_rehearsal, t_el_queue,
               t_rd_judge_rehearsal, t_rd_posctl_direction, t_rd_posctl_tiny, t_rd_queue,
               t_rd2_reference_override, t_rd2_posctl_tiny, t_rd2_judge, t_rd2_queue,
-              t_pu_ul_train_loop, t_pu_lib_rehearsal, t_pu_queue):
+              t_pu_ul_train_loop, t_pu_lib_rehearsal, t_pu_queue, t_vh_judge, t_vh_queue):
         t(a.tokenizer, a.data, a.scratch)
     n_ok = sum(ok for _, ok, _ in RESULTS)
     write_json(Path(a.scratch) / "cpu_tests.json", {"passed": n_ok, "total": len(RESULTS), "results": RESULTS})
