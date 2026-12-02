@@ -75,6 +75,12 @@ vpi 校准 9010–9013 的 P_EP、C_EP 探针结果；mtba 主种子 1001–1006
   - 只有换干净行的散布 0.06 → HISTORY_GENERIC 82%、BEYOND 2%；
   - 全无 → NOT_DETECTED 91.5%、BEYOND 0%。
 
+### 7.1 真实数据演示结果（12-02，服务器 CPU，vh_judge.py sha256 0d5a8099…）
+- mtba 主种子 1001–1006（含 C2 零值，全路径）→ **NOT_DETECTED**：p_d 0.46、τ 上界 0.024、p₂ 0.25、p₃ 0.044、P–C 种子均值相关 −0.24（p_d 不显著，p₂、p₃ 不进判读）。
+- mtba 10 种子（d 检验）→ **NO_RESULT**：p_d 0.023；留一去掉 s9013 后 0.49（单离群种子被暴露）。
+- vpi 校准 4 种子（d 检验）→ **HISTORY_UNSPECIFIED**：p_d 1.6×10⁻⁶、留一全部 < 0.002（无 C2、无参照检验，来源不能判）。
+- 两侧可达：NOT_DETECTED（真实）、散布显著（真实）、HISTORY_BEYOND_SWAP / REFERENCE_OR_SHARED / HISTORY_GENERIC（合成）。
+
 ## 8. 功效与种子数
 v1 规则下的模拟（2000 次）：校准量级下 6 种子 0.67、8 种子 0.79、10 种子 0.92，故取 10 个种子。v2 加入参照检验后，10 种子在 P 随顺序 0.17 时功效 0.82（+ FRAGILE 0.11），0.10 时仅 0.27（申报）。
 
