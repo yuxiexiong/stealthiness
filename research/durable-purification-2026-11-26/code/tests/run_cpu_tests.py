@@ -1367,11 +1367,14 @@ def t_vh_judge(tok_path, data, scratch):
     import shutil as _sh
     import vh_judge as vj
     assert abs(vj.f_sf(3.855, 5, 25) - 0.01) < 1e-3 and abs(vj.chi2_ppf(0.10, 9) - 4.168) < 1e-2
-    vp = [vj.judge_rows(*vj.synthetic((0.04 ** 2 + 0.17 ** 2) ** 0.5, 0.04, seed=s))["verdict"] for s in range(1, 61)]
+    vp = [vj.judge_rows(*vj.synthetic(0.17, 0.059, seed=s))["verdict"] for s in range(1, 61)]
+    vr = [vj.judge_rows(*vj.synthetic(0.0, 0.059, seed=s))["verdict"] for s in range(1, 61)]
     vn = [vj.judge_rows(*vj.synthetic(0.0, 0.0, seed=s))["verdict"] for s in range(1, 61)]
-    vg = [vj.judge_rows(*vj.synthetic(0.06, 0.06, seed=s))["verdict"] for s in range(1, 61)]
-    assert vp.count("HISTORY_POISON") >= 48 and vn.count("NOT_DETECTED") >= 42 and vn.count("HISTORY_POISON") == 0
-    assert vg.count("HISTORY_POISON") <= 3, vg
+    vg = [vj.judge_rows(*vj.synthetic(0.06, 0.0, 0.06, seed=s))["verdict"] for s in range(1, 61)]
+    assert vp.count("HISTORY_BEYOND_SWAP") >= 40, vp
+    assert vr.count("HISTORY_BEYOND_SWAP") == 0 and vr.count("REFERENCE_OR_SHARED") >= 40, "reference-only must not pass"
+    assert vn.count("NOT_DETECTED") >= 45 and not any(x.startswith("HISTORY_BEYOND") for x in vn)
+    assert vg.count("HISTORY_GENERIC") >= 40 and vg.count("HISTORY_BEYOND_SWAP") <= 3, vg
     root = Path(scratch) / "vh_judge"; _sh.rmtree(root, ignore_errors=True)
     def put(name, probes, mts, sha="x", imm=0.0):
         d = root / "pp" / f"{name}__vpi__EP__{probes}"; d.mkdir(parents=True, exist_ok=True)
@@ -1385,18 +1388,18 @@ def t_vh_judge(tok_path, data, scratch):
     for s in range(1001, 1011):
         mu = rng.gauss(0, 0.15)
         put(f"C_k400_s{s}", "E1V3_n5", [-0.3 + rng.gauss(0, 0.02) for _ in range(6)])
-        put(f"C2_k400_s{s}", "E1V3_n5", [-0.3 + rng.gauss(0, 0.02) for _ in range(6)])
+        put(f"C2vh_k400_s{s}", "E1V3_n5", [-0.3 + rng.gauss(0, 0.02) for _ in range(6)])
         put(f"P_vpi_k400_s{s}", "E1V3_n5", [-0.2 + mu + rng.gauss(0, 0.02) for _ in range(6)], sha=f"h{s}")
         put(f"P_vpi_k400_s{s}", "NOPROBE", [], sha=f"h{s}", imm=0.5 if s == 1010 else 0.0)
         ev(f"P_vpi_k400_s{s}", 0.5 if s == 1009 else 1.0); ev(f"C_k400_s{s}", 0.0)
     out = vj.judge(root, list(range(1001, 1011)))
-    assert out["n_included"] == 8 and out["verdict"].startswith("HISTORY_POISON"), (out.get("verdict"), out.get("why"))
+    assert out["n_included"] == 8 and out["verdict"].startswith("HISTORY_BEYOND_SWAP"), (out.get("verdict"), out.get("why"))
     assert [c["seed"] for c in out["cells"] if not c["included"]] == [1009, 1010]
-    assert "sensitivity_all_seeds" in out and "describe_delta_minus_step0" in out
+    assert all(k in out for k in ("sensitivity_all_seeds", "describe_delta_minus_step0", "describe_step0_d", "describe_asr_d", "P_vs_C"))
     put("P_vpi_k400_s1001", "NOPROBE", [], sha="other")
     assert vj.judge(root, list(range(1001, 1011)))["verdict"] == "INCOMPLETE", "Q7 mismatch"
     put("P_vpi_k400_s1001", "NOPROBE", [], sha="h1001")
-    _sh.rmtree(root / "pp" / "C2_k400_s1002__vpi__EP__E1V3_n5")
+    _sh.rmtree(root / "pp" / "C2vh_k400_s1002__vpi__EP__E1V3_n5")
     r = vj.judge(root, list(range(1001, 1011)))
     assert r["verdict"] == "INCOMPLETE" and "s1002" in " ".join(r["why"]), "any missing result -> INCOMPLETE"
 
@@ -1411,7 +1414,7 @@ def t_vh_queue(tok_path, data, scratch):
     ids = [j["id"] for j in jobs]
     assert len(ids) == len(set(ids)) == 89 and ids[-1] == "judge_vh", len(ids)
     first_P = min(i for i, x in enumerate(ids) if x.startswith("pp_P_"))
-    assert all(ids.index(f"pp_{n}_k400_s{s}__vpi__EP__E1V3_n5") < first_P for s in range(1001, 1011) for n in ("C", "C2"))
+    assert all(ids.index(f"pp_{n}_k400_s{s}__vpi__EP__E1V3_n5") < first_P for s in range(1001, 1011) for n in ("C", "C2vh"))
     assert all("/R/1.7b/vh/" in j["done"] or j["id"].startswith("train_") for j in jobs)
     assert not any(x.startswith("train_P_") and int(x[-4:]) <= 1006 for x in ids), "existing P must not be retrained"
     # models the real runner's training stand-in will be asked to produce must not include existing P/C 1001-1006
@@ -1419,14 +1422,19 @@ def t_vh_queue(tok_path, data, scratch):
     for s in range(1001, 1007):
         for n in (f"C_k400_s{s}", f"P_vpi_k400_s{s}"):
             (mdir / n).mkdir(parents=True, exist_ok=True); (mdir / n / "DONE.json").write_text("{}")
+    # the server's real state: E1 left train_C2_k400_s100x done markers although those models were deleted
+    for s in range(1001, 1007):
+        dm = root / "1.7b" / "done" / f"train_C2_k400_s{s}.json"; dm.parent.mkdir(parents=True, exist_ok=True)
+        dm.write_text("{}")
     log = root / "exec.log"
     _fake_queue(root, jobs, {"log": str(log), "e1v3": {"A_C": {"5": 0.3}, "dP": 0.1}})
     J_ = json.load(open(root / "1.7b" / "vh" / "VH_JUDGE.json"))
+    assert all(f"train_C2vh_k400_s{s}" in log.read_text().split() for s in range(1001, 1011)), "every C2vh trained"
     assert J_["verdict"] not in ("INCOMPLETE",) and J_["n_included"] == 10, (J_.get("verdict"), J_.get("why"))
-    assert not any(m.startswith("C2_") for m in _models(root)), "every C2 deleted after its probe job"
+    assert not any(m.startswith("C2vh_") for m in _models(root)), "every C2vh deleted after its probe job"
     assert all(f"P_vpi_k400_s{s}" in _models(root) for s in range(1001, 1011)), "P kept"
     runs = log.read_text().split()
-    assert runs.index("pp_C2_k400_s1001__vpi__EP__E1V3_n5") < runs.index("pp_P_vpi_k400_s1001__vpi__EP__E1V3_n5")
+    assert runs.index("pp_C2vh_k400_s1001__vpi__EP__E1V3_n5") < runs.index("pp_P_vpi_k400_s1001__vpi__EP__E1V3_n5")
 
 
 def main():

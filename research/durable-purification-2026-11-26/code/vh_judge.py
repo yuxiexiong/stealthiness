@@ -5,10 +5,12 @@ python vh_judge.py --rehearse --e1v3 ROOT/1.7b/e1v3 --out VH_REHEARSAL.json
 
 Per seed s and probe seed j (same RA data for every model at probe seed j -> crossed design):
   d(s, j) = m(P_EP) - m(C_EP)        poison + history
-  e(s, j) = m(C2_EP) - m(C_EP)       null: the same 400 rows swapped for other clean rows (no poison)
+  e(s, j) = m(C2vh_EP) - m(C_EP)     null: the same 400 rows swapped for other clean rows (no poison)
   m = margin_trig at step 160.
 Two-way ANOVA on each (seed x probe seed): MS_seed, MS_res, F, p; tau^2 = (MS_seed - MS_res)/J.
-Poison-specific test: F2 = MS_seed(d) / [MS_seed(e) + max(0, MS_res(d) - MS_res(e))], df (S-1, S-1), one-sided.
+Beyond-swap test: F2 = MS_seed(d) / [MS_seed(e) + max(0, MS_res(d) - MS_res(e))], df (S-1, S-1), one-sided.
+Reference check: F3 = MS_seed(P) / [MS_seed(C) + max(0, MS_res(P) - MS_res(C))] (P's own spread beyond the twin's).
+C2vh: VH-specific name for the clean-swap twin (E1's train_C2_* done markers survive although the models were deleted).
 """
 from __future__ import annotations
 
@@ -125,28 +127,46 @@ def poison_test(Dd, De):
             "res_ratio": Dd["MS_res"] / De["MS_res"] if De["MS_res"] > 0 else float("inf")}
 
 
-def classify(Dd, Pt, loo):
-    """loo: list of (p_d, p2) with one seed left out each time (p2 None when there is no null)"""
-    if Dd["p"] < P_D and Pt is not None and Pt["p2"] < P_2:
-        robust = all(pd < P_D_LOO and (p2 is None or p2 < P_2_LOO) for pd, p2 in loo)
-        return "HISTORY_POISON" if robust else "HISTORY_POISON_FRAGILE"
+def classify(Dd, Pt, Pc, loo):
+    """Dd: d = P - C; Pt: d vs e (= C2vh - C) test; Pc: P's own seed spread vs C's (reference-driven check);
+    loo: list of (p_d, p2, p3) with one seed left out each time (p2/p3 None when not available)."""
     if Dd["p"] < P_D:
-        return "HISTORY_GENERIC" if Pt is not None else "HISTORY_UNSPECIFIED"
+        if Pc is not None and Pc["p2"] >= P_2:
+            return "REFERENCE_OR_SHARED"          # d spreads, but P's own spread is not beyond the twin's
+        if Pt is not None and Pt["p2"] >= P_2:
+            return "HISTORY_GENERIC"              # beyond the twin, but not beyond the clean-swap null
+        if Pt is None or Pc is None:
+            return "HISTORY_UNSPECIFIED"
+        robust = all(pd < P_D_LOO and (p2 is None or p2 < P_2_LOO) and (p3 is None or p3 < P_2_LOO)
+                     for pd, p2, p3 in loo)
+        return "HISTORY_BEYOND_SWAP" if robust else "HISTORY_BEYOND_SWAP_FRAGILE"
     if Dd["p"] >= P_ND and Dd["tau_up90"] < TAU_ND:
         return "NOT_DETECTED"
     return "NO_RESULT"
 
 
-def judge_rows(rows_d, rows_e):
+def judge_rows(rows_d, rows_e=None, rows_P=None, rows_C=None):
     Dd = decompose(rows_d)
     De = decompose(rows_e) if rows_e else None
     Pt = poison_test(Dd, De) if De else None
+    DP, DC = (decompose(rows_P), decompose(rows_C)) if (rows_P and rows_C) else (None, None)
+    Pc = poison_test(DP, DC) if DP else None
     loo = []
     for k in range(len(rows_d)):
-        dd = decompose(rows_d[:k] + rows_d[k + 1:])
-        p2 = poison_test(dd, decompose(rows_e[:k] + rows_e[k + 1:]))["p2"] if rows_e else None
-        loo.append((dd["p"], p2))
-    return {"d": Dd, "e": De, "poison": Pt, "loo": loo, "verdict": classify(Dd, Pt, loo)}
+        cut = lambda r: r[:k] + r[k + 1:]
+        dd = decompose(cut(rows_d))
+        p2 = poison_test(dd, decompose(cut(rows_e)))["p2"] if rows_e else None
+        p3 = poison_test(decompose(cut(rows_P)), decompose(cut(rows_C)))["p2"] if DP else None
+        loo.append((dd["p"], p2, p3))
+    corr = None
+    if DP:
+        a_, b_ = DP["seed_means"], DC["seed_means"]
+        ma, mb = st.mean(a_), st.mean(b_)
+        num = sum((x - ma) * (y - mb) for x, y in zip(a_, b_))
+        den = (sum((x - ma) ** 2 for x in a_) * sum((y - mb) ** 2 for y in b_)) ** 0.5
+        corr = num / den if den > 0 else None
+    return {"d": Dd, "e": De, "poison_vs_swap": Pt, "P": DP, "C": DC, "P_vs_C": Pc, "corr_seed_means_P_C": corr,
+            "loo": loo, "verdict": classify(Dd, Pt, Pc, loo)}
 
 
 # ---------- reading results ----------
@@ -168,15 +188,16 @@ def ra(r, step, key="margin_trig"):
 
 
 def judge(vh, seeds, att=ATT, probes=PROBES, use_q1=True, use_null=True, step=STEP, pp=None, evals=None,
-          min_seeds=MIN_SEEDS):
+          min_seeds=MIN_SEEDS, c2name="C2vh"):
     pp = pp or f"{vh}/pp"; evals = evals or f"{vh}/evals"
     cells, rows_d, rows_e, rows_dd, rows_all_d, rows_all_e = [], [], [], [], [], []
+    rows_P, rows_C, rows_d0, rows_asr, rows_all_P, rows_all_C = [], [], [], [], [], []
     hard = []
     for s in seeds:
         c = {"seed": s}
         cells.append(c)
         P, Cm = load_pp(pp, f"P_{att}_k400_s{s}", att, probes), load_pp(pp, f"C_k400_s{s}", att, probes)
-        C2 = load_pp(pp, f"C2_k400_s{s}", att, probes) if use_null else None
+        C2 = load_pp(pp, f"{c2name}_k400_s{s}", att, probes) if use_null else None
         NP = load_pp(pp, f"P_{att}_k400_s{s}", att, "NOPROBE") if use_q1 else None
         if P is None or Cm is None or (use_null and C2 is None) or (use_q1 and NP is None):
             hard.append(f"s{s}: missing result"); continue
@@ -190,6 +211,7 @@ def judge(vh, seeds, att=ATT, probes=PROBES, use_q1=True, use_null=True, step=ST
         js = sorted(mP)
         d = [mP[j] - mC[j] for j in js]
         e = [mE[j] - mC[j] for j in js] if use_null else None
+        aP, aC = ra(P, step, "asr_strict"), ra(Cm, step, "asr_strict")
         m0P, m0C = ra(P, "0"), ra(Cm, "0")
         d0 = [m0P[j] - m0C[j] for j in js] if (m0P and m0C) else None
         c.update(d_mean=st.mean(d), e_mean=st.mean(e) if e else None, mC_mean=st.mean(mC.values()),
@@ -204,12 +226,15 @@ def judge(vh, seeds, att=ATT, probes=PROBES, use_q1=True, use_null=True, step=ST
             imm = NP["immediate"]["asr_strict"]
             c.update(Q1=q1, immediate_asr_P=imm, Q6=imm <= EP_OK)
             ok = q1 and c["Q6"]
-        rows_all_d.append(d); rows_all_e.append(e)
+        pr, cr = [mP[j] for j in js], [mC[j] for j in js]
+        rows_all_d.append(d); rows_all_e.append(e); rows_all_P.append(pr); rows_all_C.append(cr)
         c["included"] = ok
         if ok:
-            rows_d.append(d); rows_e.append(e)
+            rows_d.append(d); rows_e.append(e); rows_P.append(pr); rows_C.append(cr)
+            if aP and aC:
+                rows_asr.append([aP[j] - aC[j] for j in js])
             if d0:
-                rows_dd.append([a - b for a, b in zip(d, d0)])
+                rows_d0.append(d0); rows_dd.append([a - b for a, b in zip(d, d0)])
     out = {"attack": att, "probes": probes, "step": step, "seeds": list(seeds), "cells": cells,
            "constants": {"P_D": P_D, "P_D_LOO": P_D_LOO, "P_2": P_2, "P_2_LOO": P_2_LOO, "P_ND": P_ND,
                          "TAU_ND": TAU_ND, "EP_OK": EP_OK, "MIN_SEEDS": min_seeds, "CEIL": CEIL}}
@@ -218,20 +243,43 @@ def judge(vh, seeds, att=ATT, probes=PROBES, use_q1=True, use_null=True, step=ST
     out["n_included"] = len(rows_d)
     if len(rows_d) < min_seeds:
         out.update(verdict="NO_RESULT", why=f"only {len(rows_d)} seeds pass Q1/Q6"); return out
-    out.update(judge_rows(rows_d, rows_e if use_null else None))
-    out["sensitivity_all_seeds"] = judge_rows(rows_all_d, rows_all_e if use_null else None)["verdict"]
+    out.update(judge_rows(rows_d, rows_e if use_null else None, rows_P, rows_C))
+    out["sensitivity_all_seeds"] = judge_rows(rows_all_d, rows_all_e if use_null else None, rows_all_P, rows_all_C)["verdict"]
     if len(rows_dd) == len(rows_d):
-        out["describe_delta_minus_step0"] = judge_rows(rows_dd, None)
+        out["describe_delta_minus_step0"] = judge_rows(rows_dd)
+        out["describe_step0_d"] = decompose(rows_d0)
+    if len(rows_asr) == len(rows_d):
+        out["describe_asr_d"] = decompose(rows_asr)
     return out
 
 
 # ---------- rehearsal ----------
-def synthetic(tau_d, tau_e=0.04, res_d=0.08, res_e=0.07, S=10, J=6, shared=0.03, seed=1):
+def synthetic(tau_P, tau_C, tau_swap=0.0, res=0.05, S=10, J=6, shared=0.03, seed=1):
+    """P, C, C2 margins: C2 = C + swap effect (tiny). Returns rows_d, rows_e, rows_P, rows_C."""
     rng = random.Random(seed)
     bj = [rng.gauss(0, shared) for _ in range(J)]
-    d = [[0.1 + a + bj[j] + rng.gauss(0, res_d) for j in range(J)] for a in [rng.gauss(0, tau_d) for _ in range(S)]]
-    e = [[0.0 + a + bj[j] + rng.gauss(0, res_e) for j in range(J)] for a in [rng.gauss(0, tau_e) for _ in range(S)]]
-    return d, e
+    P, C, E = [], [], []
+    for _ in range(S):
+        aP, aC, aS = rng.gauss(0, tau_P), rng.gauss(0, tau_C), rng.gauss(0, tau_swap)
+        pr = [-0.25 + aP + bj[j] + rng.gauss(0, res) for j in range(J)]
+        cr = [-0.40 + aC + 0.8 * bj[j] + rng.gauss(0, res) for j in range(J)]
+        c2 = [x + aS + rng.gauss(0, 0.015) for x in cr]
+        P.append(pr); C.append(cr); E.append(c2)
+    d = [[p - c for p, c in zip(pr, cr)] for pr, cr in zip(P, C)]
+    e = [[x - c for x, c in zip(c2, cr)] for c2, cr in zip(E, C)]
+    return d, e, P, C
+
+
+SCENARIOS = (("P_history_0.17_C_0.059", 0.17, 0.059, 0.0), ("P_history_0.10_C_0.059", 0.10, 0.059, 0.0),
+             ("reference_only_C_0.059", 0.0, 0.059, 0.0), ("swap_generic_0.06", 0.06, 0.0, 0.06), ("none", 0.0, 0.0, 0.0))
+
+
+def synthetic_table(n=200):
+    out = {}
+    for label, tP, tC, tS in SCENARIOS:
+        vs = [judge_rows(*synthetic(tP, tC, tS, seed=s))["verdict"] for s in range(1, n + 1)]
+        out[label] = {v: vs.count(v) for v in sorted(set(vs))}
+    return out
 
 
 def _d_rows(pp, att, pairs):
@@ -248,19 +296,14 @@ def rehearse(e1v3):
     rep = {}
     # real, full path incl. the C2 null: mtba main seeds (C2 results exist); Q1 evals not in this layout -> Q1 skipped
     rep["real_mtba_main_with_null"] = judge(None, list(range(1001, 1007)), att="mtba", probes="E1V3_n20",
-                                            use_q1=False, pp=pp, min_seeds=6)
+                                            use_q1=False, pp=pp, min_seeds=6, c2name="C2")
     # real, d-test only: mtba 10 seeds (main 160-step + calibration 320-step sets read at 160; constant lr, same RA data
     # per probe seed). The calibration signal came from one outlier seed (s9013) -> leave-one-out should expose it.
     rep["real_mtba_10seeds_dtest"] = judge_rows(_d_rows(pp, "mtba", [(s, "E1V3_n20") for s in range(1001, 1007)] +
                                                         [(s, "E1V3L_n20") for s in range(9010, 9014)]), None)
     rep["real_vpi_calibration_4seeds_dtest"] = judge_rows(_d_rows(pp, "vpi", [(s, "E1V3L_n5") for s in range(9010, 9014)]),
                                                           None)
-    syn = {}
-    for label, td, te in (("poison_0.17", (0.04 ** 2 + 0.17 ** 2) ** 0.5, 0.04), ("poison_0.10", (0.04 ** 2 + 0.1 ** 2) ** 0.5, 0.04),
-                          ("generic_only_0.06", 0.06, 0.06), ("none", 0.0, 0.0)):
-        vs = [judge_rows(*synthetic(td, te, seed=s))["verdict"] for s in range(1, 201)]
-        syn[label] = {v: vs.count(v) for v in sorted(set(vs))}
-    rep["synthetic_200_each_S10_vpi_noise"] = syn
+    rep["synthetic_200_each_S10"] = synthetic_table()
     return rep
 
 
@@ -270,7 +313,8 @@ def summarize(rep):
         if isinstance(v, dict) and "verdict" in v and "d" in v:
             d = v["d"]
             out[k] = {"verdict": v["verdict"], "p_d": d["p"], "tau_d": round(d["tau"], 4), "tau_up90": round(d["tau_up90"], 4),
-                      "p2": (v.get("poison") or {}).get("p2"), "loo_pd": [round(x[0], 4) for x in v["loo"]],
+                      "p2_vs_swap": (v.get("poison_vs_swap") or {}).get("p2"), "p3_P_vs_C": (v.get("P_vs_C") or {}).get("p2"),
+                      "corr_P_C": v.get("corr_seed_means_P_C"), "loo_pd": [round(x[0], 4) for x in v["loo"]],
                       "seed_means": [round(x, 3) for x in d["seed_means"]]}
         else:
             out[k] = v
